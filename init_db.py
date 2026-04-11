@@ -1,5 +1,10 @@
 from database import get_connection
-from config import RANK_RATES
+from config import (
+    COOKIE_RANK_RATES,
+    TWOFA_RANK_RATES,
+    COOKIE_REFERRAL_RATES,
+    TWOFA_REFERRAL_RATES,
+)
 
 
 def column_exists(cursor, table_name, column_name):
@@ -22,6 +27,11 @@ def init_db():
         referrer_id INTEGER,
         is_active INTEGER NOT NULL DEFAULT 1,
         current_mode TEXT NOT NULL DEFAULT 'idle',
+        cookie_valid_count INTEGER NOT NULL DEFAULT 0,
+        twofa_valid_count INTEGER NOT NULL DEFAULT 0,
+        valid_referral_count INTEGER NOT NULL DEFAULT 0,
+        vip_previous_rank TEXT,
+        vip_expires_at TIMESTAMP,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )
     """)
@@ -42,6 +52,7 @@ def init_db():
     CREATE TABLE IF NOT EXISTS submissions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id INTEGER NOT NULL,
+        submit_type TEXT NOT NULL DEFAULT 'cookie',
         quantity INTEGER NOT NULL DEFAULT 0,
         locked_rate REAL NOT NULL,
         total_hold_amount REAL NOT NULL DEFAULT 0,
@@ -60,8 +71,11 @@ def init_db():
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         submission_id INTEGER NOT NULL,
         user_id INTEGER NOT NULL,
+        submit_type TEXT NOT NULL DEFAULT 'cookie',
         account_username TEXT NOT NULL,
         account_password TEXT NOT NULL,
+        account_extra TEXT,
+        account_2fa_key TEXT,
         status TEXT NOT NULL DEFAULT 'pending',
         review_batch_id INTEGER,
         exported_at TIMESTAMP,
@@ -76,6 +90,7 @@ def init_db():
     CREATE TABLE IF NOT EXISTS review_batches (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         batch_code TEXT UNIQUE NOT NULL,
+        batch_type TEXT NOT NULL DEFAULT 'cookie',
         total_accounts INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT 'open',
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -106,8 +121,10 @@ def init_db():
 
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS rank_rates (
-        rank_name TEXT PRIMARY KEY,
-        rate REAL NOT NULL
+        rank_name TEXT NOT NULL,
+        work_type TEXT NOT NULL,
+        rate REAL NOT NULL,
+        PRIMARY KEY (rank_name, work_type)
     )
     """)
 
@@ -145,9 +162,105 @@ def init_db():
     )
     """)
 
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS referrals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        referrer_user_id INTEGER NOT NULL,
+        referred_user_id INTEGER NOT NULL UNIQUE,
+        is_valid INTEGER NOT NULL DEFAULT 0,
+        reward_type TEXT NOT NULL DEFAULT 'pending',
+        fixed_reward_paid INTEGER NOT NULL DEFAULT 0,
+        lifetime_enabled INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        validated_at TIMESTAMP,
+        FOREIGN KEY (referrer_user_id) REFERENCES users(id),
+        FOREIGN KEY (referred_user_id) REFERENCES users(id)
+    )
+    """)
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS referral_rates (
+        rank_name TEXT NOT NULL,
+        work_type TEXT NOT NULL,
+        rate REAL NOT NULL,
+        PRIMARY KEY (rank_name, work_type)
+    )
+    """)
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS referral_commission_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        referrer_user_id INTEGER NOT NULL,
+        referred_user_id INTEGER NOT NULL,
+        referral_id INTEGER,
+        work_type TEXT NOT NULL,
+        valid_count INTEGER NOT NULL DEFAULT 0,
+        rate REAL NOT NULL DEFAULT 0,
+        amount REAL NOT NULL DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (referrer_user_id) REFERENCES users(id),
+        FOREIGN KEY (referred_user_id) REFERENCES users(id),
+        FOREIGN KEY (referral_id) REFERENCES referrals(id)
+    )
+    """)
+
     try:
         if not column_exists(cursor, "users", "current_mode"):
             cursor.execute("ALTER TABLE users ADD COLUMN current_mode TEXT NOT NULL DEFAULT 'idle'")
+    except Exception:
+        pass
+
+    try:
+        if not column_exists(cursor, "users", "cookie_valid_count"):
+            cursor.execute("ALTER TABLE users ADD COLUMN cookie_valid_count INTEGER NOT NULL DEFAULT 0")
+    except Exception:
+        pass
+
+    try:
+        if not column_exists(cursor, "users", "twofa_valid_count"):
+            cursor.execute("ALTER TABLE users ADD COLUMN twofa_valid_count INTEGER NOT NULL DEFAULT 0")
+    except Exception:
+        pass
+
+    try:
+        if not column_exists(cursor, "users", "valid_referral_count"):
+            cursor.execute("ALTER TABLE users ADD COLUMN valid_referral_count INTEGER NOT NULL DEFAULT 0")
+    except Exception:
+        pass
+
+    try:
+        if not column_exists(cursor, "users", "vip_previous_rank"):
+            cursor.execute("ALTER TABLE users ADD COLUMN vip_previous_rank TEXT")
+    except Exception:
+        pass
+
+    try:
+        if not column_exists(cursor, "users", "vip_expires_at"):
+            cursor.execute("ALTER TABLE users ADD COLUMN vip_expires_at TIMESTAMP")
+    except Exception:
+        pass
+
+    try:
+        if not column_exists(cursor, "submissions", "submit_type"):
+            cursor.execute("ALTER TABLE submissions ADD COLUMN submit_type TEXT NOT NULL DEFAULT 'cookie'")
+    except Exception:
+        pass
+
+    try:
+        if not column_exists(cursor, "submission_accounts", "submit_type"):
+            cursor.execute("ALTER TABLE submission_accounts ADD COLUMN submit_type TEXT NOT NULL DEFAULT 'cookie'")
+    except Exception:
+        pass
+
+    try:
+        if not column_exists(cursor, "submission_accounts", "account_extra"):
+            cursor.execute("ALTER TABLE submission_accounts ADD COLUMN account_extra TEXT")
+    except Exception:
+        pass
+
+    try:
+        if not column_exists(cursor, "submission_accounts", "account_2fa_key"):
+            cursor.execute("ALTER TABLE submission_accounts ADD COLUMN account_2fa_key TEXT")
     except Exception:
         pass
 
@@ -163,11 +276,43 @@ def init_db():
     except Exception:
         pass
 
-    for rank_name, rate in RANK_RATES.items():
+    try:
+        if not column_exists(cursor, "review_batches", "batch_type"):
+            cursor.execute("ALTER TABLE review_batches ADD COLUMN batch_type TEXT NOT NULL DEFAULT 'cookie'")
+    except Exception:
+        pass
+
+    for rank_name, rate in COOKIE_RANK_RATES.items():
         cursor.execute("""
-            INSERT OR IGNORE INTO rank_rates (rank_name, rate)
-            VALUES (?, ?)
-        """, (rank_name, rate))
+            INSERT INTO rank_rates (rank_name, work_type, rate)
+            VALUES (?, ?, ?)
+            ON CONFLICT(rank_name, work_type)
+            DO UPDATE SET rate = excluded.rate
+        """, (rank_name, "cookie", rate))
+
+    for rank_name, rate in TWOFA_RANK_RATES.items():
+        cursor.execute("""
+            INSERT INTO rank_rates (rank_name, work_type, rate)
+            VALUES (?, ?, ?)
+            ON CONFLICT(rank_name, work_type)
+            DO UPDATE SET rate = excluded.rate
+        """, (rank_name, "2fa", rate))
+
+    for rank_name, rate in COOKIE_REFERRAL_RATES.items():
+        cursor.execute("""
+            INSERT INTO referral_rates (rank_name, work_type, rate)
+            VALUES (?, ?, ?)
+            ON CONFLICT(rank_name, work_type)
+            DO UPDATE SET rate = excluded.rate
+        """, (rank_name, "cookie", rate))
+
+    for rank_name, rate in TWOFA_REFERRAL_RATES.items():
+        cursor.execute("""
+            INSERT INTO referral_rates (rank_name, work_type, rate)
+            VALUES (?, ?, ?)
+            ON CONFLICT(rank_name, work_type)
+            DO UPDATE SET rate = excluded.rate
+        """, (rank_name, "2fa", rate))
 
     conn.commit()
     conn.close()

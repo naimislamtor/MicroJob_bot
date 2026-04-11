@@ -6,12 +6,24 @@ def get_main_menu_keyboard(telegram_id=None):
     keyboard = [
         ["👤 Profile", "💰 Balance"],
         ["📥 Submit Account", "📊 My Report"],
-        ["ℹ️ Help"]
+        ["👥 Referral", "ℹ️ Help"]
     ]
 
     if telegram_id in ADMIN_IDS:
         keyboard.append(["🛠️ Admin"])
 
+    return ReplyKeyboardMarkup(
+        keyboard,
+        resize_keyboard=True,
+        one_time_keyboard=False
+    )
+
+
+def get_submit_type_keyboard():
+    keyboard = [
+        ["🍪 Cookie Submit", "🔐 2FA Submit"],
+        ["🏠 Main Menu"]
+    ]
     return ReplyKeyboardMarkup(
         keyboard,
         resize_keyboard=True,
@@ -34,6 +46,7 @@ def get_admin_menu_keyboard():
     keyboard = [
         ["📦 Batch List", "📈 System Report"],
         ["🏅 Rank", "💵 Rank Rate Update"],
+        ["💸 Referral Rate Update", "👑 VIP Membership"],
         ["🏠 Main Menu"]
     ]
     return ReplyKeyboardMarkup(

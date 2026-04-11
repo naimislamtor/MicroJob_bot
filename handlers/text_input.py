@@ -11,16 +11,28 @@ from database import (
     review_batch_by_valid_usernames,
     get_admin_action_session,
 )
-from handlers.menu import get_main_menu_keyboard, get_submit_menu_keyboard, get_admin_menu_keyboard
+from handlers.menu import (
+    get_main_menu_keyboard,
+    get_submit_type_keyboard,
+)
 from handlers.profile import profile_command
-from handlers.submit import process_single_account_submission
+from handlers.referral_panel import referral_panel_handler
+from handlers.submit import (
+    activate_cookie_submit_mode,
+    activate_2fa_submit_mode,
+    process_cookie_account_submission,
+    process_2fa_account_submission,
+)
 from handlers.admin_batch import notify_users_after_review, list_batches_command
 from handlers.admin_panel import admin_panel_handler, system_report_button_handler
 from handlers.admin_manage import (
     start_rank_change_flow,
     start_rank_rate_update_flow,
+    start_referral_rate_update_flow,
+    start_vip_membership_flow,
     process_rank_target_input,
     process_rate_value_input,
+    process_vip_target_input,
     admin_cancel_text_handler,
 )
 
@@ -38,53 +50,7 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
 
-    # Batch review session
-    if telegram_id in ADMIN_IDS:
-        admin_review_session = get_admin_review_session(telegram_id)
-
-        if admin_review_session and admin_review_session["status"] == "awaiting_valid_usernames":
-            valid_usernames = [item.strip() for item in text.replace("\n", "|").split("|") if item.strip()]
-
-            if not valid_usernames:
-                await update.message.reply_text(
-                    "❌ No valid usernames found.\n\n"
-                    "Please send like this:\n"
-                    "`user1|user2|user3`",
-                    parse_mode="Markdown"
-                )
-                return
-
-            result = review_batch_by_valid_usernames(
-                admin_review_session["selected_batch_code"],
-                valid_usernames
-            )
-
-            if "error" in result:
-                error_map = {
-                    "batch_not_found": "❌ Batch not found.",
-                    "batch_already_reviewed": "⚠️ This batch has already been reviewed.",
-                    "no_pending_accounts_in_batch": "📭 No pending accounts found in this batch."
-                }
-                await update.message.reply_text(error_map.get(result["error"], "❌ Review failed."))
-                clear_admin_review_session(telegram_id)
-                return
-
-            clear_admin_review_session(telegram_id)
-
-            text_response = (
-                "✅ Batch Review Completed\n\n"
-                f"🧾 Batch Code:\n`{result['batch_code']}`\n\n"
-                f"📦 Reviewed Accounts: {result['total_accounts']}\n"
-                f"✅ Valid: {result['total_valid']}\n"
-                f"❌ Rejected: {result['total_rejected']}\n\n"
-                "💡 Only this batch was reviewed. New submissions remain safe."
-            )
-
-            await update.message.reply_text(text_response, parse_mode="Markdown")
-            await notify_users_after_review(context.bot, result["per_user"])
-            return
-
-    # Admin action session
+    # ---------------- ADMIN ACTION SESSION ----------------
     if telegram_id in ADMIN_IDS:
         admin_action_session = get_admin_action_session(telegram_id)
 
@@ -103,10 +69,32 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                 await process_rate_value_input(update, context)
                 return
 
+            # FIX — referral rate support
+            if action_type == "awaiting_referral_rate_value":
+                await process_rate_value_input(update, context)
+                return
+
+            if action_type == "awaiting_vip_target":
+                await process_vip_target_input(update, context)
+                return
+
+    # ---------------- SUBMIT ROUTING ----------------
+    if user["current_mode"] == "submit_cookie_mode":
+        if text not in {"🛑 Stop Submit", "🏠 Main Menu"}:
+            await process_cookie_account_submission(update, context)
+            return
+
+    if user["current_mode"] == "submit_2fa_mode":
+        if text not in {"🛑 Stop Submit", "🏠 Main Menu"}:
+            await process_2fa_account_submission(update, context)
+            return
+
+    # ---------------- PROFILE ----------------
     if text == "👤 Profile":
         await profile_command(update, context)
         return
 
+    # ---------------- BALANCE ----------------
     if text == "💰 Balance":
         balance = get_balance_by_user_id(user["id"])
 
@@ -120,23 +108,25 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
 
+    # ---------------- SUBMIT ----------------
     if text == "📥 Submit Account":
-        update_user_mode(user["id"], "submit_mode")
+        update_user_mode(user["id"], "choose_submit_type")
 
         await update.message.reply_text(
-            "📥 Submit Mode Activated\n\n"
-            "Supported formats:\n\n"
-            "1️⃣ `username|password`\n"
-            "2️⃣ `username|password|cookie`\n"
-            "3️⃣ `username|password|extra|cookie`\n\n"
-            "📝 Rules:\n"
-            "• 2-part input = normal save only\n"
-            "• 3/4-part input = auto convert + auto push\n"
-            "• If push fails, account will NOT be saved\n\n"
-            "🛑 When finished, tap 'Stop Submit'.",
-            reply_markup=get_submit_menu_keyboard(),
-            parse_mode="Markdown"
+            "📥 Submit Account\n\n"
+            "Please choose submit type first.\n\n"
+            "🍪 Cookie Submit\n"
+            "🔐 2FA Submit",
+            reply_markup=get_submit_type_keyboard()
         )
+        return
+
+    if text == "🍪 Cookie Submit":
+        await activate_cookie_submit_mode(update, context)
+        return
+
+    if text == "🔐 2FA Submit":
+        await activate_2fa_submit_mode(update, context)
         return
 
     if text == "🛑 Stop Submit":
@@ -159,44 +149,48 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
 
+    # ---------------- REPORT ----------------
     if text == "📊 My Report":
         balance = get_balance_by_user_id(user["id"])
         report = get_today_report_by_user_id(user["id"])
 
         await update.message.reply_text(
             "📊 Daily Report\n\n"
-            f"📥 Submitted Today: {report['submitted_today']}\n"
-            f"✅ Valid Today: {report['valid_today']}\n"
-            f"❌ Rejected Today: {report['rejected_today']}\n\n"
-            f"💵 Earned Today: ৳ {report['earned_today']:.2f}\n"
-            f"🕓 Hold Balance: ৳ {balance['hold_balance']:.2f}\n"
-            f"💰 Main Balance: ৳ {balance['main_balance']:.2f}\n"
+            "🍪 Cookie Section\n"
+            f"📥 Submitted Today: {report['cookie_submitted_today']}\n"
+            f"✅ Valid Today: {report['cookie_valid_today']}\n"
+            f"❌ Rejected Today: {report['cookie_rejected_today']}\n"
+            f"💵 Earned Today: ৳ {report['cookie_earned_today']:.2f}\n\n"
+            "🔐 2FA Section\n"
+            f"📥 Submitted Today: {report['twofa_submitted_today']}\n"
+            f"✅ Valid Today: {report['twofa_valid_today']}\n"
+            f"❌ Rejected Today: {report['twofa_rejected_today']}\n"
+            f"💵 Earned Today: ৳ {report['twofa_earned_today']:.2f}\n\n"
+            "📈 Total Summary\n"
+            f"📥 Total Submitted Today: {report['submitted_today']}\n"
+            f"✅ Total Valid Today: {report['valid_today']}\n"
+            f"❌ Total Rejected Today: {report['rejected_today']}\n"
+            f"💵 Total Earned Today: ৳ {report['earned_today']:.2f}\n\n"
             f"🏅 Rank: {user['rank']}",
             reply_markup=get_main_menu_keyboard(telegram_id)
         )
         return
 
+    # ---------------- REFERRAL ----------------
+    if text == "👥 Referral":
+        await referral_panel_handler(update, context)
+        return
+
+    # ---------------- HELP ----------------
     if text == "ℹ️ Help":
         await update.message.reply_text(
             "ℹ️ Help Center\n\n"
-            "📥 Supported submit formats:\n"
-            "`username|password`\n"
-            "`username|password|cookie`\n"
-            "`username|password|extra|cookie`\n\n"
-            "📝 Notes:\n"
-            "• 2-part input = normal pending save\n"
-            "• 3/4-part input = auto convert + auto push\n"
-            "• If push fails, nothing will be saved\n\n"
-            "👤 Use Profile to see your account details.\n"
-            "💰 Use Balance to see your balances.\n"
-            "📊 Use My Report to see today's summary.\n"
-            "🛑 Use Stop Submit to exit submit mode.",
-            reply_markup=get_main_menu_keyboard(telegram_id),
-            parse_mode="Markdown"
+            "Use menu buttons to navigate.",
+            reply_markup=get_main_menu_keyboard(telegram_id)
         )
         return
 
-    # Admin Panel
+    # ---------------- ADMIN PANEL ----------------
     if text == "🛠️ Admin":
         await admin_panel_handler(update, context)
         return
@@ -217,19 +211,10 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         await start_rank_rate_update_flow(update, context)
         return
 
-    if user["current_mode"] == "submit_mode":
-        await process_single_account_submission(update, context)
+    if text == "💸 Referral Rate Update":
+        await start_referral_rate_update_flow(update, context)
         return
 
-    if telegram_id in ADMIN_IDS:
-        await update.message.reply_text(
-            "⚠️ Unknown admin action.\n\n👇 Please use the admin buttons below.",
-            reply_markup=get_admin_menu_keyboard()
-        )
+    if text == "👑 VIP Membership":
+        await start_vip_membership_flow(update, context)
         return
-
-    await update.message.reply_text(
-        "⚠️ I did not understand that message.\n\n"
-        "👇 Please use the buttons below.",
-        reply_markup=get_main_menu_keyboard(telegram_id)
-    )

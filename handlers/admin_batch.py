@@ -16,11 +16,46 @@ from database import (
     review_batch_by_valid_usernames,
     get_connection,
     get_batch_report,
+    process_user_rank_updates_after_review,
+    check_and_mark_referral_valid_for_user,
+    get_user_by_id,
 )
-from handlers.menu import get_admin_menu_keyboard
-
+from handlers.admin_manage import notify_user_rank_changed
+from handlers.referral import build_referral_reward_choice_keyboard
+from handlers.referral_commission import process_referral_commission_after_review
 
 BATCHES_PER_PAGE = 5
+
+
+def get_batch_type_label(batch_type: str):
+    return "🍪 Cookie" if batch_type == "cookie" else "🔐 2FA"
+
+
+def get_batch_type_value_from_mode(mode: str):
+    if mode.startswith("cookie_"):
+        return "cookie"
+    if mode.startswith("twofa_"):
+        return "2fa"
+    return "cookie"
+
+
+def get_status_value_from_mode(mode: str):
+    if mode.endswith("_reviewed"):
+        return "reviewed"
+    return "pending"
+
+
+def build_batch_type_keyboard():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🍪 Cookie Pending", callback_data="batch_page:cookie_pending:1"),
+            InlineKeyboardButton("🔐 2FA Pending", callback_data="batch_page:twofa_pending:1"),
+        ],
+        [
+            InlineKeyboardButton("🍪 Cookie Reviewed", callback_data="batch_page:cookie_reviewed:1"),
+            InlineKeyboardButton("🔐 2FA Reviewed", callback_data="batch_page:twofa_reviewed:1"),
+        ]
+    ])
 
 
 async def export_pending_batch_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -32,11 +67,41 @@ async def export_pending_batch_command(update: Update, context: ContextTypes.DEF
         )
         return
 
-    batch_info = create_pending_review_batch()
+    batch_type = "cookie"
+
+    if context.args:
+        raw_type = (context.args[0] or "").strip().lower()
+        if raw_type in {"cookie", "cookies"}:
+            batch_type = "cookie"
+        elif raw_type in {"2fa", "twofa"}:
+            batch_type = "2fa"
+        else:
+            await update.message.reply_text(
+                "⚠️ Export Format\n\n"
+                "Use this command:\n\n"
+                "`/export_pending_batch cookie`\n"
+                "or\n"
+                "`/export_pending_batch 2fa`",
+                parse_mode="Markdown"
+            )
+            return
+    else:
+        await update.message.reply_text(
+            "⚠️ Export Format\n\n"
+            "Use this command:\n\n"
+            "`/export_pending_batch cookie`\n"
+            "or\n"
+            "`/export_pending_batch 2fa`",
+            parse_mode="Markdown"
+        )
+        return
+
+    batch_info = create_pending_review_batch(batch_type=batch_type)
 
     if not batch_info:
         await update.message.reply_text(
-            "📭 No Pending Accounts\n\nThere are no new pending accounts available for export."
+            f"📭 No Pending {get_batch_type_label(batch_type)} Accounts\n\n"
+            "There are no new pending accounts available for export."
         )
         return
 
@@ -55,14 +120,26 @@ async def export_pending_batch_command(update: Update, context: ContextTypes.DEF
     ws = wb.active
     ws.title = "Pending Accounts"
 
-    headers = [
-        "Serial",
-        "Username",
-        "Password",
-        "User Full Name",
-        "Telegram Username",
-        "Submitted At"
-    ]
+    if batch_type == "cookie":
+        headers = [
+            "Serial",
+            "Username",
+            "Password",
+            "Extra",
+            "User Full Name",
+            "Telegram Username",
+            "Submitted At",
+        ]
+    else:
+        headers = [
+            "Serial",
+            "Username",
+            "Password",
+            "2FA Key",
+            "User Full Name",
+            "Telegram Username",
+            "Submitted At",
+        ]
 
     ws.append(headers)
 
@@ -72,22 +149,36 @@ async def export_pending_batch_command(update: Update, context: ContextTypes.DEF
 
     for index, row in enumerate(rows, start=1):
         telegram_username = f"@{row['telegram_username']}" if row["telegram_username"] else ""
-        ws.append([
-            index,
-            row["account_username"],
-            row["account_password"],
-            row["full_name"],
-            telegram_username,
-            row["created_at"]
-        ])
+
+        if batch_type == "cookie":
+            ws.append([
+                index,
+                row["account_username"],
+                row["account_password"],
+                row["account_extra"] or "",
+                row["full_name"],
+                telegram_username,
+                row["created_at"]
+            ])
+        else:
+            ws.append([
+                index,
+                row["account_username"],
+                row["account_password"],
+                row["account_2fa_key"] or "",
+                row["full_name"],
+                telegram_username,
+                row["created_at"]
+            ])
 
     column_widths = {
         "A": 10,
         "B": 25,
         "C": 25,
-        "D": 25,
-        "E": 20,
+        "D": 35,
+        "E": 25,
         "F": 22,
+        "G": 22,
     }
 
     for col, width in column_widths.items():
@@ -97,6 +188,7 @@ async def export_pending_batch_command(update: Update, context: ContextTypes.DEF
 
     caption = (
         "📦 Pending Batch Export Ready\n\n"
+        f"📂 Type: {get_batch_type_label(batch_type)}\n"
         f"🧾 Batch Code:\n`{batch_code}`\n\n"
         f"📊 Total Accounts: {total_accounts}\n"
         f"📄 File Format: Excel (.xlsx)\n\n"
@@ -133,25 +225,60 @@ def build_batch_nav_keyboard(mode: str, page: int, total_pages: int):
     if row:
         buttons.append(row)
 
-    toggle_mode = "reviewed" if mode == "pending" else "pending"
-    toggle_label = "🔄 Reviewed" if mode == "pending" else "🔄 Pending"
+    if mode == "cookie_pending":
+        buttons.append([
+            InlineKeyboardButton("🔄 Cookie Reviewed", callback_data="batch_page:cookie_reviewed:1"),
+            InlineKeyboardButton("🔁 2FA Pending", callback_data="batch_page:twofa_pending:1"),
+        ])
+    elif mode == "cookie_reviewed":
+        buttons.append([
+            InlineKeyboardButton("🔄 Cookie Pending", callback_data="batch_page:cookie_pending:1"),
+            InlineKeyboardButton("🔁 2FA Reviewed", callback_data="batch_page:twofa_reviewed:1"),
+        ])
+    elif mode == "twofa_pending":
+        buttons.append([
+            InlineKeyboardButton("🔄 2FA Reviewed", callback_data="batch_page:twofa_reviewed:1"),
+            InlineKeyboardButton("🔁 Cookie Pending", callback_data="batch_page:cookie_pending:1"),
+        ])
+    elif mode == "twofa_reviewed":
+        buttons.append([
+            InlineKeyboardButton("🔄 2FA Pending", callback_data="batch_page:twofa_pending:1"),
+            InlineKeyboardButton("🔁 Cookie Reviewed", callback_data="batch_page:cookie_reviewed:1"),
+        ])
+
     buttons.append([
-        InlineKeyboardButton(
-            toggle_label,
-            callback_data=f"batch_page:{toggle_mode}:1"
-        )
+        InlineKeyboardButton("📂 All Batch Sections", callback_data="batch_page:selector:1")
     ])
 
     return InlineKeyboardMarkup(buttons)
 
 
+async def send_batch_selector(chat):
+    await chat.send_message(
+        "📦 Batch Sections\n\nPlease choose which batch section you want to view.",
+        reply_markup=build_batch_type_keyboard()
+    )
+
+
 async def send_batch_page(chat, mode: str, page: int):
-    if mode == "pending":
-        all_batches = list(get_open_batches(limit=1000))
-        title = "📦 Pending Batches"
+    if mode == "selector":
+        await send_batch_selector(chat)
+        return
+
+    batch_type = get_batch_type_value_from_mode(mode)
+    status_mode = get_status_value_from_mode(mode)
+
+    if batch_type == "cookie":
+        type_label = "🍪 Cookie"
     else:
-        all_batches = [b for b in get_recent_batches(limit=1000) if b["status"] == "reviewed"]
-        title = "✅ Reviewed Batches"
+        type_label = "🔐 2FA"
+
+    if status_mode == "pending":
+        all_batches = list(get_open_batches(limit=1000, batch_type=batch_type))
+        title = f"{type_label} Pending Batches"
+    else:
+        all_batches = [b for b in get_recent_batches(limit=1000, batch_type=batch_type) if b["status"] == "reviewed"]
+        title = f"{type_label} Reviewed Batches"
 
     total_batches = len(all_batches)
 
@@ -161,16 +288,10 @@ async def send_batch_page(chat, mode: str, page: int):
             "📭 No batches found in this section."
         )
 
-        keyboard = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton(
-                    "🔄 Reviewed" if mode == "pending" else "🔄 Pending",
-                    callback_data=f"batch_page:{'reviewed' if mode == 'pending' else 'pending'}:1"
-                )
-            ]
-        ])
-
-        await chat.send_message(empty_text, reply_markup=keyboard)
+        await chat.send_message(
+            empty_text,
+            reply_markup=build_batch_nav_keyboard(mode, 1, 1)
+        )
         return
 
     total_pages = max(1, math.ceil(total_batches / BATCHES_PER_PAGE))
@@ -191,9 +312,12 @@ async def send_batch_page(chat, mode: str, page: int):
     await chat.send_message(header_text)
 
     for batch in page_batches:
-        if mode == "pending":
+        batch_type_text = get_batch_type_label(batch["batch_type"])
+
+        if status_mode == "pending":
             text = (
                 "📦 Pending Batch\n\n"
+                f"📂 Type: {batch_type_text}\n"
                 f"🧾 Batch Code:\n`{batch['batch_code']}`\n\n"
                 f"📊 Accounts: {batch['total_accounts']}\n"
                 f"📌 Status: Open"
@@ -210,6 +334,7 @@ async def send_batch_page(chat, mode: str, page: int):
         else:
             text = (
                 "✅ Reviewed Batch\n\n"
+                f"📂 Type: {batch_type_text}\n"
                 f"🧾 Batch Code:\n`{batch['batch_code']}`\n\n"
                 f"📊 Accounts: {batch['total_accounts']}\n"
                 f"📌 Status: Reviewed"
@@ -245,7 +370,7 @@ async def list_batches_command(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
 
-    await send_batch_page(update.effective_chat, mode="pending", page=1)
+    await send_batch_selector(update.effective_chat)
 
 
 async def batch_page_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -278,8 +403,16 @@ async def batch_page_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     except ValueError:
         page = 1
 
-    if mode not in {"pending", "reviewed"}:
-        mode = "pending"
+    valid_modes = {
+        "selector",
+        "cookie_pending",
+        "cookie_reviewed",
+        "twofa_pending",
+        "twofa_reviewed",
+    }
+
+    if mode not in valid_modes:
+        mode = "selector"
 
     await send_batch_page(query.message.chat, mode=mode, page=page)
 
@@ -325,6 +458,7 @@ async def review_batch_button_callback(update: Update, context: ContextTypes.DEF
 
     await query.message.reply_text(
         "✅ Batch Selected for Review\n\n"
+        f"📂 Type: {get_batch_type_label(batch['batch_type'])}\n"
         f"🧾 Selected Batch:\n`{batch_code}`\n\n"
         "✍️ Now send valid usernames in this format:\n\n"
         "`username1|username2|username3`\n\n"
@@ -363,6 +497,7 @@ async def batch_report_button_callback(update: Update, context: ContextTypes.DEF
 
     text = (
         "📊 Batch Report\n\n"
+        f"📂 Type: {get_batch_type_label(report['batch_type'])}\n"
         f"🧾 Batch Code: {report['batch_code']}\n"
         f"📌 Status: {report['status'].title()}\n"
         f"📥 Total Reviewed: {report['total_reviewed']}\n"
@@ -412,7 +547,7 @@ async def review_valid_command(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.message.reply_text(
             "❌ Batch Code Missing\n\n"
             "Example:\n"
-            "/review_valid BATCH-20260406-210000\n"
+            "/review_valid COOKIE-BATCH-20260406-210000\n"
             "user1|user2|user3"
         )
         return
@@ -450,6 +585,7 @@ async def review_valid_command(update: Update, context: ContextTypes.DEFAULT_TYP
 
     text = (
         "✅ Batch Review Completed\n\n"
+        f"📂 Type: {get_batch_type_label(result['batch_type'])}\n"
         f"🧾 Batch Code:\n`{result['batch_code']}`\n\n"
         f"📦 Reviewed Accounts: {result['total_accounts']}\n"
         f"✅ Valid: {result['total_valid']}\n"
@@ -458,7 +594,109 @@ async def review_valid_command(update: Update, context: ContextTypes.DEFAULT_TYP
     )
 
     await update.message.reply_text(text, parse_mode="Markdown")
+
     await notify_users_after_review(context.bot, result["per_user"])
+    await process_rank_updates_after_review(context.bot, result["per_user"])
+    await process_referrals_after_review(context.bot, result["per_user"])
+    await process_referral_commission_after_review(
+        context.bot,
+        build_referral_commission_payload(result["per_user"], result["batch_type"])
+    )
+
+
+def build_referral_commission_payload(per_user, batch_type):
+    payload = {}
+
+    for user_id, summary in per_user.items():
+        payload[user_id] = {
+            "approved_amount": summary.get("approved_amount", 0.0),
+            "valid_count": summary.get("valid_count", 0),
+            "work_type": batch_type,
+        }
+
+    return payload
+
+
+async def process_rank_updates_after_review(bot, per_user):
+    if not per_user:
+        return
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    for user_id in per_user.keys():
+        cursor.execute("""
+            SELECT telegram_id
+            FROM users
+            WHERE id = ?
+        """, (user_id,))
+        user = cursor.fetchone()
+
+        if not user:
+            continue
+
+        rank_process_result = process_user_rank_updates_after_review(user_id)
+
+        vip_result = rank_process_result.get("vip_result", {})
+        auto_result = rank_process_result.get("auto_result", {})
+
+        if vip_result.get("expired"):
+            await notify_user_rank_changed(
+                bot=bot,
+                user_telegram_id=user["telegram_id"],
+                old_rank=vip_result["old_rank"],
+                new_rank=vip_result["new_rank"],
+                change_type="manual",
+            )
+
+        if auto_result.get("upgraded"):
+            await notify_user_rank_changed(
+                bot=bot,
+                user_telegram_id=user["telegram_id"],
+                old_rank=auto_result["old_rank"],
+                new_rank=auto_result["new_rank"],
+                change_type="auto",
+            )
+
+    conn.close()
+
+
+async def process_referrals_after_review(bot, per_user):
+    if not per_user:
+        return
+
+    for referred_user_id in per_user.keys():
+        referral_result = check_and_mark_referral_valid_for_user(referred_user_id)
+
+        if not referral_result.get("became_valid"):
+            continue
+
+        referrer_user_id = referral_result["referrer_user_id"]
+        referred_user = get_user_by_id(referred_user_id)
+        referrer_user = get_user_by_id(referrer_user_id)
+
+        if not referrer_user:
+            continue
+
+        referred_name = "Your referral"
+        if referred_user:
+            referred_name = referred_user["full_name"] or f"User #{referred_user_id}"
+
+        text = (
+            "🎉 Referral Became Valid\n\n"
+            f"👤 Referral User: {referred_name}\n"
+            "✅ Status: Valid Referral Counted\n\n"
+            "Now choose your reward option:"
+        )
+
+        try:
+            await bot.send_message(
+                chat_id=referrer_user["telegram_id"],
+                text=text,
+                reply_markup=build_referral_reward_choice_keyboard(referral_result["referral_id"])
+            )
+        except Exception:
+            pass
 
 
 async def notify_users_after_review(bot, per_user):

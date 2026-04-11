@@ -11,10 +11,10 @@ from database import (
     create_single_account_submission,
     update_user_mode,
 )
-from handlers.menu import get_submit_menu_keyboard
+from handlers.menu import get_submit_menu_keyboard, get_submit_type_keyboard
 
 
-def parse_account_line(text: str):
+def parse_cookie_account_line(text: str):
     """
     Supported formats:
     1) username|password
@@ -67,6 +67,38 @@ def parse_account_line(text: str):
     }
 
 
+def parse_2fa_account_line(text: str):
+    """
+    Supported format:
+    1) username|password|2fa_key
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return {"error": "empty"}
+
+    parts = [p.strip() for p in raw.split("|")]
+
+    if len(parts) != 3:
+        return {"error": "invalid_2fa_format"}
+
+    username = parts[0].strip().lower()
+    password = parts[1].strip()
+    twofa_key = parts[2].strip()
+
+    if not username or not password:
+        return {"error": "missing_username_or_password"}
+
+    if not twofa_key:
+        return {"error": "missing_2fa_key"}
+
+    return {
+        "mode": "2fa",
+        "username": username,
+        "password": password,
+        "twofa_key": twofa_key,
+    }
+
+
 def build_converted_line(username: str, password: str, extra: str, cookie: str) -> str:
     return f"{username}:{password}||{extra}|{cookie}||"
 
@@ -105,62 +137,99 @@ def is_status_complete(status_json: dict):
     if not isinstance(status_json, dict):
         return False
 
-    status = status_json.get("status")
-    if isinstance(status, str):
-        status = status.strip().lower()
-        if status in {"completed", "done", "success", "finished"}:
-            return True
-        if status in {"processing", "pending", "queued", "running"}:
-            return False
+    status_value = str(status_json.get("status", "")).strip().lower()
+    state_value = str(status_json.get("state", "")).strip().lower()
+    message_value = str(status_json.get("message", "")).strip().lower()
 
-    data = status_json.get("data", {})
-    if isinstance(data, dict):
-        nested_status = data.get("status")
-        if isinstance(nested_status, str):
-            nested_status = nested_status.strip().lower()
-            if nested_status in {"completed", "done", "success", "finished"}:
-                return True
-            if nested_status in {"processing", "pending", "queued", "running"}:
-                return False
+    completed_markers = {
+        "completed",
+        "complete",
+        "done",
+        "finished",
+        "success",
+        "successful",
+        "processed",
+    }
+
+    processing_markers = {
+        "pending",
+        "processing",
+        "running",
+        "queued",
+        "in_progress",
+        "in progress",
+    }
+
+    if status_value in completed_markers or state_value in completed_markers:
+        return True
+
+    if status_value in processing_markers or state_value in processing_markers:
+        return False
+
+    if "complete" in message_value or "success" in message_value or "finished" in message_value:
+        return True
+
+    if "processing" in message_value or "pending" in message_value or "running" in message_value:
+        return False
 
     return False
 
 
 def extract_counts(status_json: dict):
     """
-    Tries both top-level and data-level fields.
+    Tries common result shapes.
     """
+    if not isinstance(status_json, dict):
+        return 0, 0
+
+    candidates = [status_json]
+    data = status_json.get("data")
+    if isinstance(data, dict):
+        candidates.append(data)
+
+    success_keys = ["success_count", "success", "valid", "ok", "done"]
+    failed_keys = ["failed_count", "failed", "invalid", "reject", "rejected"]
+
     success_count = 0
     failed_count = 0
 
-    if isinstance(status_json, dict):
-        success_count = status_json.get("success_count", 0) or 0
-        failed_count = status_json.get("failed_count", 0) or 0
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
 
-        data = status_json.get("data", {})
-        if isinstance(data, dict):
-            success_count = data.get("success_count", success_count) or 0
-            failed_count = data.get("failed_count", failed_count) or 0
+        for key in success_keys:
+            if key in candidate:
+                try:
+                    success_count = int(candidate.get(key) or 0)
+                    break
+                except Exception:
+                    pass
+
+        for key in failed_keys:
+            if key in candidate:
+                try:
+                    failed_count = int(candidate.get(key) or 0)
+                    break
+                except Exception:
+                    pass
 
     return success_count, failed_count
 
 
 def push_and_check_status(converted_line: str):
     try:
-        encoded = base64.b64encode(converted_line.encode()).decode()
-        payload = f"accounts={encoded}"
+        encoded_line = base64.b64encode(converted_line.encode("utf-8")).decode("utf-8")
 
         push_response = requests.post(
             PUSH_API_URL,
-            headers={"Content-Type": "text/plain"},
-            data=payload,
+            json={"data": encoded_line},
             timeout=20,
         )
 
-        if push_response.status_code != 202:
+        if push_response.status_code != 200:
             return {
                 "success": False,
-                "message": f"Push failed with status {push_response.status_code}"
+                "message": f"Push API HTTP {push_response.status_code}"
             }
 
         try:
@@ -168,7 +237,7 @@ def push_and_check_status(converted_line: str):
         except Exception:
             return {
                 "success": False,
-                "message": "Push response is not valid JSON"
+                "message": "Push API returned invalid JSON"
             }
 
         job_id = extract_job_id(push_json)
@@ -181,7 +250,6 @@ def push_and_check_status(converted_line: str):
         # Retry status check
         max_attempts = 3
         wait_seconds = 2
-        last_status_json = None
 
         for _ in range(max_attempts):
             time.sleep(wait_seconds)
@@ -192,18 +260,12 @@ def push_and_check_status(converted_line: str):
             )
 
             if status_response.status_code != 200:
-                last_status_json = {
-                    "status_code": status_response.status_code
-                }
                 continue
 
             try:
                 status_json = status_response.json()
             except Exception:
-                last_status_json = {"error": "invalid_json"}
                 continue
-
-            last_status_json = status_json
 
             if not is_status_complete(status_json):
                 continue
@@ -252,7 +314,34 @@ async def submit_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    update_user_mode(user["id"], "submit_mode")
+    update_user_mode(user["id"], "choose_submit_type")
+
+    text = (
+        "📥 Submit Account\n\n"
+        "Please choose submit type first.\n\n"
+        "🍪 Cookie Submit\n"
+        "🔐 2FA Submit"
+    )
+
+    await update.message.reply_text(
+        text,
+        reply_markup=get_submit_type_keyboard()
+    )
+
+
+async def activate_cookie_submit_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    telegram_user = update.effective_user
+    telegram_id = telegram_user.id
+
+    user = get_user_by_telegram_id(telegram_id)
+
+    if not user:
+        await update.message.reply_text(
+            "❌ You are not registered yet.\n\nPlease use /start first."
+        )
+        return
+
+    update_user_mode(user["id"], "submit_cookie_mode")
 
     text = (
         "📥 Submit Mode Activated\n\n"
@@ -274,7 +363,39 @@ async def submit_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-async def process_single_account_submission(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def activate_2fa_submit_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    telegram_user = update.effective_user
+    telegram_id = telegram_user.id
+
+    user = get_user_by_telegram_id(telegram_id)
+
+    if not user:
+        await update.message.reply_text(
+            "❌ You are not registered yet.\n\nPlease use /start first."
+        )
+        return
+
+    update_user_mode(user["id"], "submit_2fa_mode")
+
+    text = (
+        "🔐 2FA Submit Mode Activated\n\n"
+        "Supported format:\n\n"
+        "`username|password|2fa_key`\n\n"
+        "📝 Rules:\n"
+        "• 3-part input = direct pending save\n"
+        "• 2FA submit does NOT use push API\n"
+        "• Submitted data will be saved directly\n\n"
+        "🛑 When finished, tap 'Stop Submit'."
+    )
+
+    await update.message.reply_text(
+        text,
+        reply_markup=get_submit_menu_keyboard(),
+        parse_mode="Markdown"
+    )
+
+
+async def process_cookie_account_submission(update: Update, context: ContextTypes.DEFAULT_TYPE):
     telegram_user = update.effective_user
     telegram_id = telegram_user.id
     text_message = (update.message.text or "").strip()
@@ -287,7 +408,7 @@ async def process_single_account_submission(update: Update, context: ContextType
         )
         return
 
-    parsed = parse_account_line(text_message)
+    parsed = parse_cookie_account_line(text_message)
 
     if "error" in parsed:
         error_map = {
@@ -333,7 +454,7 @@ async def process_single_account_submission(update: Update, context: ContextType
     username = parsed["username"]
     password = parsed["password"]
 
-    if is_pending_username_exists(username):
+    if is_pending_username_exists(username, "cookie"):
         await update.message.reply_text(
             "🚫 Duplicate Pending Username\n\n"
             f"👤 Username: {username}\n"
@@ -343,7 +464,7 @@ async def process_single_account_submission(update: Update, context: ContextType
         return
 
     rank = user["rank"]
-    locked_rate = get_rate_by_rank(rank)
+    locked_rate = get_rate_by_rank(rank, "cookie")
 
     # Normal mode
     if parsed["mode"] == "normal":
@@ -351,7 +472,8 @@ async def process_single_account_submission(update: Update, context: ContextType
             user_id=user["id"],
             account_username=username,
             account_password=password,
-            locked_rate=locked_rate
+            locked_rate=locked_rate,
+            submit_type="cookie",
         )
 
         await update.message.reply_text(
@@ -400,7 +522,9 @@ async def process_single_account_submission(update: Update, context: ContextType
         user_id=user["id"],
         account_username=username,
         account_password=password,
-        locked_rate=locked_rate
+        locked_rate=locked_rate,
+        submit_type="cookie",
+        account_extra=extra if extra else None,
     )
 
     await update.message.reply_text(
@@ -414,5 +538,89 @@ async def process_single_account_submission(update: Update, context: ContextType
         f"🕓 Added to Hold Balance: ৳ {total_hold_amount:.2f}\n"
         "📌 Status: Pending Review\n\n"
         f"📊 API Result: {push_result['message']}",
+        reply_markup=get_submit_menu_keyboard()
+    )
+
+
+async def process_2fa_account_submission(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    telegram_user = update.effective_user
+    telegram_id = telegram_user.id
+    text_message = (update.message.text or "").strip()
+
+    user = get_user_by_telegram_id(telegram_id)
+
+    if not user:
+        await update.message.reply_text(
+            "❌ You are not registered yet.\n\nPlease use /start first."
+        )
+        return
+
+    parsed = parse_2fa_account_line(text_message)
+
+    if "error" in parsed:
+        error_map = {
+            "empty": (
+                "❌ Empty Input\n\n"
+                "Send account like:\n"
+                "`username|password|2fa_key`"
+            ),
+            "invalid_2fa_format": (
+                "❌ Invalid Format\n\n"
+                "Supported:\n"
+                "`username|password|2fa_key`"
+            ),
+            "missing_username_or_password": (
+                "❌ Username / Password Missing\n\n"
+                "Use:\n"
+                "`username|password|2fa_key`"
+            ),
+            "missing_2fa_key": (
+                "❌ 2FA Key Missing\n\n"
+                "Use:\n"
+                "`username|password|2fa_key`"
+            ),
+        }
+
+        await update.message.reply_text(
+            error_map.get(parsed["error"], "❌ Invalid input"),
+            reply_markup=get_submit_menu_keyboard(),
+            parse_mode="Markdown"
+        )
+        return
+
+    username = parsed["username"]
+    password = parsed["password"]
+    twofa_key = parsed["twofa_key"]
+
+    if is_pending_username_exists(username, "2fa"):
+        await update.message.reply_text(
+            "🚫 Duplicate Pending Username\n\n"
+            f"👤 Username: {username}\n"
+            "📌 Status: Already Pending",
+            reply_markup=get_submit_menu_keyboard()
+        )
+        return
+
+    rank = user["rank"]
+    locked_rate = get_rate_by_rank(rank, "2fa")
+
+    submission_id, total_hold_amount = create_single_account_submission(
+        user_id=user["id"],
+        account_username=username,
+        account_password=password,
+        locked_rate=locked_rate,
+        submit_type="2fa",
+        account_2fa_key=twofa_key,
+    )
+
+    await update.message.reply_text(
+        "✅ 2FA Account Accepted Successfully\n\n"
+        f"👤 Username: {username}\n"
+        f"📦 Mode: 2FA Submit\n"
+        f"🧾 Submission ID: #{submission_id}\n"
+        f"🏅 Rank: {rank}\n"
+        f"💵 Rate: ৳ {locked_rate:.2f}\n"
+        f"🕓 Added to Hold Balance: ৳ {total_hold_amount:.2f}\n"
+        "📌 Status: Pending Review",
         reply_markup=get_submit_menu_keyboard()
     )
