@@ -52,6 +52,9 @@ async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 text += f"• {b}\n"
             text += "\n"
 
+    elif progress and progress.get("is_max_or_special_rank"):
+        text += "🏆 You are at highest rank or special rank\n\n"
+
     text += "📌 Status: Active"
 
     await update.message.reply_text(

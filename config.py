@@ -70,8 +70,28 @@ TWOFA_REFERRAL_RATES = {
     "Diamond": 0.20,
     "VIP": 0.30,
 }
-
 REFERRAL_VALIDATION_EFFECTIVE_COUNT = 100
+# ================= WEEKLY RANKING BONUS =================
+WEEKLY_RANKING_BONUS = {
+    1: 200.0,
+    2: 150.0,
+    3: 100.0,
+    4: 50.0,
+    5: 50.0,
+    6: 50.0,
+    7: 50.0,
+    8: 50.0,
+    9: 50.0,
+    10: 50.0,
+}
+
+# ================= WITHDRAW LOG SETTINGS =================
+WITHDRAW_LOG_CHAT_ID = -1003906069755
+
+WITHDRAW_LOG_PROMO = (
+    "✨ Fast • Secure • Trusted Withdraw System\n"
+    "💼 Powered by admin MicroJob Ultimate"
+)
 
 PUSH_API_URL = "https://submitwork.org/api/push"
 PUSH_STATUS_URL = "https://submitwork.org/api/status"

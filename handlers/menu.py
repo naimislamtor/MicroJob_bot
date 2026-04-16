@@ -6,7 +6,8 @@ def get_main_menu_keyboard(telegram_id=None):
     keyboard = [
         ["👤 Profile", "💰 Balance"],
         ["📥 Submit Account", "📊 My Report"],
-        ["👥 Referral", "ℹ️ Help"]
+        ["👥 Referral", "🏆 Weekly Ranking"],
+        ["💸 Withdraw", "ℹ️ Help"]
     ]
 
     if telegram_id in ADMIN_IDS:
@@ -47,6 +48,7 @@ def get_admin_menu_keyboard():
         ["📦 Batch List", "📈 System Report"],
         ["🏅 Rank", "💵 Rank Rate Update"],
         ["💸 Referral Rate Update", "👑 VIP Membership"],
+        ["💳 Withdraw Requests", "📢 Broadcast"],
         ["🏠 Main Menu"]
     ]
     return ReplyKeyboardMarkup(

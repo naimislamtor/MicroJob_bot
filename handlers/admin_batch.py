@@ -19,6 +19,8 @@ from database import (
     process_user_rank_updates_after_review,
     check_and_mark_referral_valid_for_user,
     get_user_by_id,
+    update_weekly_ranking_after_review,
+    apply_weekly_bonus_if_needed,
 )
 from handlers.admin_manage import notify_user_rank_changed
 from handlers.referral import build_referral_reward_choice_keyboard
@@ -56,6 +58,186 @@ def build_batch_type_keyboard():
             InlineKeyboardButton("🔐 2FA Reviewed", callback_data="batch_page:twofa_reviewed:1"),
         ]
     ])
+
+
+def export_batch_to_excel(batch_code: str):
+    batch = get_batch_by_code(batch_code)
+
+    if not batch:
+        return {"error": "batch_not_found"}
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        SELECT sa.id,
+               sa.user_id,
+               sa.submit_type,
+               sa.account_username,
+               sa.account_password,
+               sa.account_extra,
+               sa.account_2fa_key,
+               sa.status,
+               sa.created_at,
+               sa.reviewed_at,
+               u.full_name,
+               u.username AS telegram_username
+        FROM submission_accounts sa
+        JOIN users u ON sa.user_id = u.id
+        WHERE sa.review_batch_id = ?
+        ORDER BY sa.id ASC
+        """,
+        (batch["id"],),
+    )
+    rows = cursor.fetchall()
+    conn.close()
+
+    if not rows:
+        return {"error": "no_accounts_in_batch"}
+
+    export_dir = "exports"
+    os.makedirs(export_dir, exist_ok=True)
+
+    file_path = os.path.join(export_dir, f"{batch_code}.xlsx")
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Batch Accounts"
+
+    if batch["batch_type"] == "cookie":
+        headers = [
+            "Serial",
+            "Username",
+            "Password",
+            "Extra",
+            "Status",
+            "User Full Name",
+            "Telegram Username",
+            "Submitted At",
+            "Reviewed At",
+        ]
+    else:
+        headers = [
+            "Serial",
+            "Username",
+            "Password",
+            "2FA Key",
+            "Status",
+            "User Full Name",
+            "Telegram Username",
+            "Submitted At",
+            "Reviewed At",
+        ]
+
+    ws.append(headers)
+
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    for index, row in enumerate(rows, start=1):
+        telegram_username = f"@{row['telegram_username']}" if row["telegram_username"] else ""
+
+        if batch["batch_type"] == "cookie":
+            ws.append([
+                index,
+                row["account_username"],
+                row["account_password"],
+                row["account_extra"] or "",
+                row["status"],
+                row["full_name"],
+                telegram_username,
+                row["created_at"],
+                row["reviewed_at"] or "",
+            ])
+        else:
+            ws.append([
+                index,
+                row["account_username"],
+                row["account_password"],
+                row["account_2fa_key"] or "",
+                row["status"],
+                row["full_name"],
+                telegram_username,
+                row["created_at"],
+                row["reviewed_at"] or "",
+            ])
+
+    column_widths = {
+        "A": 10,
+        "B": 25,
+        "C": 25,
+        "D": 35,
+        "E": 14,
+        "F": 25,
+        "G": 22,
+        "H": 22,
+        "I": 22,
+    }
+
+    for col, width in column_widths.items():
+        ws.column_dimensions[col].width = width
+
+    wb.save(file_path)
+
+    return {
+        "success": True,
+        "file_path": file_path,
+        "batch_code": batch["batch_code"],
+        "batch_type": batch["batch_type"],
+        "status": batch["status"],
+        "total_accounts": len(rows),
+    }
+
+
+async def download_batch_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    telegram_user = update.effective_user
+
+    if telegram_user.id not in ADMIN_IDS:
+        await update.message.reply_text(
+            "❌ Access Denied\n\nOnly admin can use this command."
+        )
+        return
+
+    if not context.args:
+        await update.message.reply_text(
+            "⚠️ Download Format\n\n"
+            "Use this command:\n\n"
+            "`/download_batch BATCH-CODE`\n\n"
+            "Example:\n"
+            "`/download_batch COOKIE-BATCH-20260411-101500`",
+            parse_mode="Markdown"
+        )
+        return
+
+    batch_code = " ".join(context.args).strip()
+    result = export_batch_to_excel(batch_code)
+
+    if "error" in result:
+        error_map = {
+            "batch_not_found": "❌ Batch not found.\n\nPlease check the batch code.",
+            "no_accounts_in_batch": "📭 No accounts found in this batch."
+        }
+        await update.message.reply_text(error_map.get(result["error"], "❌ Export failed."))
+        return
+
+    caption = (
+        "📥 Batch File Download Ready\n\n"
+        f"🧾 Batch Code:\n`{result['batch_code']}`\n\n"
+        f"📂 Type: {get_batch_type_label(result['batch_type'])}\n"
+        f"📌 Status: {result['status'].title()}\n"
+        f"📊 Total Accounts: {result['total_accounts']}\n"
+        "📄 File Format: Excel (.xlsx)"
+    )
+
+    with open(result["file_path"], "rb") as f:
+        await update.message.reply_document(
+            document=f,
+            filename=f"{result['batch_code']}.xlsx",
+            caption=caption,
+            parse_mode="Markdown"
+        )
 
 
 async def export_pending_batch_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -105,100 +287,25 @@ async def export_pending_batch_command(update: Update, context: ContextTypes.DEF
         )
         return
 
-    batch_id = batch_info["batch_id"]
-    batch_code = batch_info["batch_code"]
-    total_accounts = batch_info["total_accounts"]
+    result = export_batch_to_excel(batch_info["batch_code"])
 
-    rows = get_batch_accounts(batch_id)
-
-    export_dir = "exports"
-    os.makedirs(export_dir, exist_ok=True)
-
-    file_path = os.path.join(export_dir, f"{batch_code}.xlsx")
-
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "Pending Accounts"
-
-    if batch_type == "cookie":
-        headers = [
-            "Serial",
-            "Username",
-            "Password",
-            "Extra",
-            "User Full Name",
-            "Telegram Username",
-            "Submitted At",
-        ]
-    else:
-        headers = [
-            "Serial",
-            "Username",
-            "Password",
-            "2FA Key",
-            "User Full Name",
-            "Telegram Username",
-            "Submitted At",
-        ]
-
-    ws.append(headers)
-
-    for cell in ws[1]:
-        cell.font = Font(bold=True)
-        cell.alignment = Alignment(horizontal="center", vertical="center")
-
-    for index, row in enumerate(rows, start=1):
-        telegram_username = f"@{row['telegram_username']}" if row["telegram_username"] else ""
-
-        if batch_type == "cookie":
-            ws.append([
-                index,
-                row["account_username"],
-                row["account_password"],
-                row["account_extra"] or "",
-                row["full_name"],
-                telegram_username,
-                row["created_at"]
-            ])
-        else:
-            ws.append([
-                index,
-                row["account_username"],
-                row["account_password"],
-                row["account_2fa_key"] or "",
-                row["full_name"],
-                telegram_username,
-                row["created_at"]
-            ])
-
-    column_widths = {
-        "A": 10,
-        "B": 25,
-        "C": 25,
-        "D": 35,
-        "E": 25,
-        "F": 22,
-        "G": 22,
-    }
-
-    for col, width in column_widths.items():
-        ws.column_dimensions[col].width = width
-
-    wb.save(file_path)
+    if "error" in result:
+        await update.message.reply_text("❌ Batch export failed.")
+        return
 
     caption = (
         "📦 Pending Batch Export Ready\n\n"
-        f"📂 Type: {get_batch_type_label(batch_type)}\n"
-        f"🧾 Batch Code:\n`{batch_code}`\n\n"
-        f"📊 Total Accounts: {total_accounts}\n"
+        f"📂 Type: {get_batch_type_label(result['batch_type'])}\n"
+        f"🧾 Batch Code:\n`{result['batch_code']}`\n\n"
+        f"📊 Total Accounts: {result['total_accounts']}\n"
         f"📄 File Format: Excel (.xlsx)\n\n"
-        f"⚡ Ready Review Command:\n`/review_valid {batch_code}`"
+        f"⚡ Ready Review Command:\n`/review_valid {result['batch_code']}`"
     )
 
-    with open(file_path, "rb") as f:
+    with open(result["file_path"], "rb") as f:
         await update.message.reply_document(
             document=f,
-            filename=f"{batch_code}.xlsx",
+            filename=f"{result['batch_code']}.xlsx",
             caption=caption,
             parse_mode="Markdown"
         )
@@ -268,10 +375,7 @@ async def send_batch_page(chat, mode: str, page: int):
     batch_type = get_batch_type_value_from_mode(mode)
     status_mode = get_status_value_from_mode(mode)
 
-    if batch_type == "cookie":
-        type_label = "🍪 Cookie"
-    else:
-        type_label = "🔐 2FA"
+    type_label = "🍪 Cookie" if batch_type == "cookie" else "🔐 2FA"
 
     if status_mode == "pending":
         all_batches = list(get_open_batches(limit=1000, batch_type=batch_type))
@@ -295,10 +399,7 @@ async def send_batch_page(chat, mode: str, page: int):
         return
 
     total_pages = max(1, math.ceil(total_batches / BATCHES_PER_PAGE))
-    if page < 1:
-        page = 1
-    if page > total_pages:
-        page = total_pages
+    page = max(1, min(page, total_pages))
 
     start_index = (page - 1) * BATCHES_PER_PAGE
     end_index = start_index + BATCHES_PER_PAGE
@@ -365,9 +466,7 @@ async def list_batches_command(update: Update, context: ContextTypes.DEFAULT_TYP
     telegram_user = update.effective_user
 
     if telegram_user.id not in ADMIN_IDS:
-        await update.message.reply_text(
-            "❌ Access Denied\n\nOnly admin can use this command."
-        )
+        await update.message.reply_text("❌ Access Denied\n\nOnly admin can use this command.")
         return
 
     await send_batch_selector(update.effective_chat)
@@ -380,9 +479,7 @@ async def batch_page_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     telegram_user = query.from_user
 
     if telegram_user.id not in ADMIN_IDS:
-        await query.message.reply_text(
-            "❌ Access Denied\n\nOnly admin can use this action."
-        )
+        await query.message.reply_text("❌ Access Denied\n\nOnly admin can use this action.")
         return
 
     data = query.data or ""
@@ -403,14 +500,7 @@ async def batch_page_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     except ValueError:
         page = 1
 
-    valid_modes = {
-        "selector",
-        "cookie_pending",
-        "cookie_reviewed",
-        "twofa_pending",
-        "twofa_reviewed",
-    }
-
+    valid_modes = {"selector", "cookie_pending", "cookie_reviewed", "twofa_pending", "twofa_reviewed"}
     if mode not in valid_modes:
         mode = "selector"
 
@@ -424,9 +514,7 @@ async def review_batch_button_callback(update: Update, context: ContextTypes.DEF
     telegram_user = query.from_user
 
     if telegram_user.id not in ADMIN_IDS:
-        await query.edit_message_text(
-            "❌ Access Denied\n\nOnly admin can use this action."
-        )
+        await query.edit_message_text("❌ Access Denied\n\nOnly admin can use this action.")
         return
 
     data = query.data or ""
@@ -439,15 +527,11 @@ async def review_batch_button_callback(update: Update, context: ContextTypes.DEF
     batch = get_batch_by_code(batch_code)
 
     if not batch:
-        await query.message.reply_text(
-            "❌ Invalid Batch Code\n\nNo batch found with this code."
-        )
+        await query.message.reply_text("❌ Invalid Batch Code\n\nNo batch found with this code.")
         return
 
     if batch["status"] != "open":
-        await query.message.reply_text(
-            "⚠️ This batch is already reviewed or closed."
-        )
+        await query.message.reply_text("⚠️ This batch is already reviewed or closed.")
         return
 
     set_admin_review_session(
@@ -475,9 +559,7 @@ async def batch_report_button_callback(update: Update, context: ContextTypes.DEF
     telegram_user = query.from_user
 
     if telegram_user.id not in ADMIN_IDS:
-        await query.message.reply_text(
-            "❌ Access Denied\n\nOnly admin can use this action."
-        )
+        await query.message.reply_text("❌ Access Denied\n\nOnly admin can use this action.")
         return
 
     data = query.data or ""
@@ -490,9 +572,7 @@ async def batch_report_button_callback(update: Update, context: ContextTypes.DEF
     report = get_batch_report(batch_code)
 
     if not report:
-        await query.message.reply_text(
-            "❌ Batch not found\n\nPlease check the batch code."
-        )
+        await query.message.reply_text("❌ Batch not found\n\nPlease check the batch code.")
         return
 
     text = (
@@ -510,14 +590,6 @@ async def batch_report_button_callback(update: Update, context: ContextTypes.DEF
         f"🧮 Reviewed At: {report['reviewed_at'] or 'Not Reviewed Yet'}"
     )
 
-    if report["top_users"]:
-        text += "\n\n🏆 Top 5 Users in This Batch\n"
-        for index, user in enumerate(report["top_users"], start=1):
-            text += (
-                f"{index}. {user['full_name']} "
-                f"(ID: {user['user_id']}) → ৳ {user['approved_amount']:.2f}\n"
-            )
-
     await query.message.reply_text(text)
 
 
@@ -525,9 +597,7 @@ async def review_valid_command(update: Update, context: ContextTypes.DEFAULT_TYP
     telegram_user = update.effective_user
 
     if telegram_user.id not in ADMIN_IDS:
-        await update.message.reply_text(
-            "❌ Access Denied\n\nOnly admin can use this command."
-        )
+        await update.message.reply_text("❌ Access Denied\n\nOnly admin can use this command.")
         return
 
     message_text = update.message.text or ""
@@ -556,18 +626,14 @@ async def review_valid_command(update: Update, context: ContextTypes.DEFAULT_TYP
 
     batch = get_batch_by_code(batch_code)
     if not batch:
-        await update.message.reply_text(
-            "❌ Invalid Batch Code\n\nNo batch found with this code."
-        )
+        await update.message.reply_text("❌ Invalid Batch Code\n\nNo batch found with this code.")
         return
 
     raw_valid_text = "\n".join(lines[1:]).replace("\n", "|")
     valid_usernames = [item.strip() for item in raw_valid_text.split("|") if item.strip()]
 
     if not valid_usernames:
-        await update.message.reply_text(
-            "❌ No valid usernames found in your input."
-        )
+        await update.message.reply_text("❌ No valid usernames found in your input.")
         return
 
     result = review_batch_by_valid_usernames(batch_code, valid_usernames)
@@ -602,6 +668,7 @@ async def review_valid_command(update: Update, context: ContextTypes.DEFAULT_TYP
         context.bot,
         build_referral_commission_payload(result["per_user"], result["batch_type"])
     )
+    await process_weekly_ranking_after_review(result["per_user"], result["batch_type"])
 
 
 def build_referral_commission_payload(per_user, batch_type):
@@ -617,6 +684,22 @@ def build_referral_commission_payload(per_user, batch_type):
     return payload
 
 
+async def process_weekly_ranking_after_review(per_user, batch_type):
+    if not per_user:
+        return
+
+    for user_id, summary in per_user.items():
+        valid_count = summary.get("valid_count", 0)
+        if valid_count > 0:
+            update_weekly_ranking_after_review(
+                user_id=user_id,
+                batch_type=batch_type,
+                valid_count=valid_count
+            )
+
+    apply_weekly_bonus_if_needed()
+
+
 async def process_rank_updates_after_review(bot, per_user):
     if not per_user:
         return
@@ -625,11 +708,7 @@ async def process_rank_updates_after_review(bot, per_user):
     cursor = conn.cursor()
 
     for user_id in per_user.keys():
-        cursor.execute("""
-            SELECT telegram_id
-            FROM users
-            WHERE id = ?
-        """, (user_id,))
+        cursor.execute("SELECT telegram_id FROM users WHERE id = ?", (user_id,))
         user = cursor.fetchone()
 
         if not user:
@@ -678,9 +757,7 @@ async def process_referrals_after_review(bot, per_user):
         if not referrer_user:
             continue
 
-        referred_name = "Your referral"
-        if referred_user:
-            referred_name = referred_user["full_name"] or f"User #{referred_user_id}"
+        referred_name = referred_user["full_name"] if referred_user else "Your referral"
 
         text = (
             "🎉 Referral Became Valid\n\n"
@@ -707,11 +784,7 @@ async def notify_users_after_review(bot, per_user):
     cursor = conn.cursor()
 
     for user_id, summary in per_user.items():
-        cursor.execute("""
-            SELECT telegram_id
-            FROM users
-            WHERE id = ?
-        """, (user_id,))
+        cursor.execute("SELECT telegram_id FROM users WHERE id = ?", (user_id,))
         user = cursor.fetchone()
 
         if not user:

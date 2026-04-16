@@ -11,8 +11,13 @@ from config import (
     REFERRAL_FIXED_REWARD,
     COOKIE_REFERRAL_RATES,
     TWOFA_REFERRAL_RATES,
+    WEEKLY_RANKING_BONUS,
 )
 
+
+# =========================
+# Basic DB Helpers
+# =========================
 
 def get_connection():
     conn = sqlite3.connect(DB_PATH)
@@ -23,6 +28,37 @@ def get_connection():
 def normalize_account_username(username):
     return username.strip().lower()
 
+
+def get_bd_now():
+    return datetime.utcnow() + timedelta(hours=6)
+
+
+def get_bd_today_utc_range():
+    """
+    Returns UTC naive datetime strings for Bangladesh local day boundaries.
+
+    Bangladesh = UTC+6
+    DB timestamps are stored as naive timestamps.
+    We compare using UTC-equivalent range:
+    local 2026-04-11 00:00:00 (+06)
+    => utc 2026-04-10 18:00:00
+    """
+    now_bd = get_bd_now()
+    start_bd = now_bd.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_bd = start_bd + timedelta(days=1)
+
+    start_utc = start_bd - timedelta(hours=6)
+    end_utc = end_bd - timedelta(hours=6)
+
+    return (
+        start_utc.strftime("%Y-%m-%d %H:%M:%S"),
+        end_utc.strftime("%Y-%m-%d %H:%M:%S"),
+    )
+
+
+# =========================
+# User / Balance
+# =========================
 
 def get_user_by_telegram_id(telegram_id):
     conn = get_connection()
@@ -109,6 +145,34 @@ def get_balance_by_user_id(user_id):
     conn.close()
     return balance
 
+
+def add_main_balance(user_id, amount):
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        UPDATE balances
+        SET main_balance = main_balance + ?,
+            total_earned = total_earned + ?
+        WHERE user_id = ?
+        """,
+        (amount, amount, user_id),
+    )
+
+    conn.commit()
+    conn.close()
+
+    return {
+        "success": True,
+        "user_id": user_id,
+        "amount": amount,
+    }
+
+
+# =========================
+# Rank Rate
+# =========================
 
 def get_default_rate_by_rank(rank, work_type="cookie"):
     if work_type == "2fa":
@@ -204,6 +268,10 @@ def update_rank_rate(rank_name, new_rate, work_type="cookie"):
     }
 
 
+# =========================
+# User Rank / Mode
+# =========================
+
 def update_user_mode(user_id, mode):
     conn = get_connection()
     cursor = conn.cursor()
@@ -264,6 +332,10 @@ def update_user_rank(user_id, new_rank, changed_by=None, reason="manual"):
     }
 
 
+# =========================
+# Rank Progress / Auto Rank
+# =========================
+
 def get_effective_valid_count_from_user_row(user_row):
     cookie_valid = user_row["cookie_valid_count"] or 0
     twofa_valid = user_row["twofa_valid_count"] or 0
@@ -304,6 +376,8 @@ def get_rank_progress_details(user_id):
             "next_rank": None,
             "effective_valid_count": effective_valid_count,
             "valid_referral_count": valid_referrals,
+            "required_effective_valid": 0,
+            "required_valid_referrals": 0,
             "remaining_valid_needed": 0,
             "remaining_referrals_needed": 0,
             "next_rank_benefits": [],
@@ -317,6 +391,8 @@ def get_rank_progress_details(user_id):
             "next_rank": None,
             "effective_valid_count": effective_valid_count,
             "valid_referral_count": valid_referrals,
+            "required_effective_valid": 0,
+            "required_valid_referrals": 0,
             "remaining_valid_needed": 0,
             "remaining_referrals_needed": 0,
             "next_rank_benefits": [],
@@ -433,24 +509,6 @@ def apply_auto_rank_upgrade(user_id):
     }
 
 
-def process_user_rank_updates_after_review(user_id):
-    """
-    Safe post-review rank processing helper.
-
-    Steps:
-    1. If VIP expired, revert to previous rank.
-    2. If user is eligible for auto rank upgrade, upgrade.
-    3. Return a structured result so handler side can send notification.
-    """
-    vip_result = check_and_process_vip_expiry(user_id)
-    auto_result = apply_auto_rank_upgrade(user_id)
-
-    return {
-        "vip_result": vip_result,
-        "auto_result": auto_result,
-    }
-
-
 def increment_valid_referral_count(user_id, amount=1):
     conn = get_connection()
     cursor = conn.cursor()
@@ -484,6 +542,10 @@ def set_valid_referral_count(user_id, new_value):
     conn.commit()
     conn.close()
 
+
+# =========================
+# VIP
+# =========================
 
 def apply_vip_membership(user_id, duration_key, changed_by=None):
     if duration_key not in VIP_ALLOWED_DURATIONS:
@@ -592,9 +654,27 @@ def check_and_process_vip_expiry(user_id):
     }
 
 
-# -------------------------------
-# Referral foundation helpers
-# -------------------------------
+def process_user_rank_updates_after_review(user_id):
+    """
+    Safe post-review rank processing helper.
+
+    Steps:
+    1. If VIP expired, revert to previous rank.
+    2. If user is eligible for auto rank upgrade, upgrade.
+    3. Return a structured result so handler side can send notification.
+    """
+    vip_result = check_and_process_vip_expiry(user_id)
+    auto_result = apply_auto_rank_upgrade(user_id)
+
+    return {
+        "vip_result": vip_result,
+        "auto_result": auto_result,
+    }
+
+
+# =========================
+# Referral
+# =========================
 
 def create_referral_record(referrer_user_id, referred_user_id):
     conn = get_connection()
@@ -866,9 +946,39 @@ def get_lifetime_referrals_by_referrer(referrer_user_id):
     return rows
 
 
-def get_referral_commission_rate(rank, work_type):
+def get_lifetime_referrals_for_user(referred_user_id):
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        SELECT *
+        FROM referrals
+        WHERE referred_user_id = ?
+          AND is_valid = 1
+          AND reward_type = 'lifetime'
+          AND lifetime_enabled = 1
+        """,
+        (referred_user_id,),
+    )
+
+    rows = cursor.fetchall()
+    conn.close()
+    return rows
+
+
+def get_referral_commission_rate(user_id_or_rank, work_type):
+    if isinstance(user_id_or_rank, int):
+        user = get_user_by_id(user_id_or_rank)
+        if not user:
+            return 0.0
+        rank = user["rank"]
+    else:
+        rank = user_id_or_rank
+
     if work_type == "2fa":
         return TWOFA_REFERRAL_RATES.get(rank, 0.05)
+
     return COOKIE_REFERRAL_RATES.get(rank, 0.05)
 
 
@@ -897,6 +1007,80 @@ def add_fixed_referral_reward(referrer_user_id, amount=None):
         "amount": reward_amount,
     }
 
+
+def get_referral_rate(rank_name, work_type="cookie"):
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        SELECT rate
+        FROM referral_rates
+        WHERE rank_name = ? AND work_type = ?
+        """,
+        (rank_name, work_type),
+    )
+    row = cursor.fetchone()
+
+    conn.close()
+
+    if row:
+        return float(row["rate"])
+
+    if work_type == "2fa":
+        return TWOFA_REFERRAL_RATES.get(rank_name, 0.05)
+
+    return COOKIE_REFERRAL_RATES.get(rank_name, 0.05)
+
+
+def update_referral_rate(rank_name, new_rate, work_type="cookie"):
+    valid_work_types = {"cookie", "2fa"}
+
+    if rank_name not in set(RANKS):
+        return {"error": "invalid_rank"}
+
+    if work_type not in valid_work_types:
+        return {"error": "invalid_work_type"}
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        SELECT rate
+        FROM referral_rates
+        WHERE rank_name = ? AND work_type = ?
+        """,
+        (rank_name, work_type),
+    )
+    existing = cursor.fetchone()
+
+    old_rate = float(existing["rate"]) if existing else None
+
+    cursor.execute(
+        """
+        INSERT INTO referral_rates (rank_name, work_type, rate)
+        VALUES (?, ?, ?)
+        ON CONFLICT(rank_name, work_type)
+        DO UPDATE SET rate = excluded.rate
+        """,
+        (rank_name, work_type, new_rate),
+    )
+
+    conn.commit()
+    conn.close()
+
+    return {
+        "rank_name": rank_name,
+        "work_type": work_type,
+        "old_rate": old_rate,
+        "new_rate": float(new_rate),
+    }
+
+
+# =========================
+# Submission / Batch
+# =========================
 
 def is_pending_username_exists(account_username, submit_type=None):
     normalized_username = normalize_account_username(account_username)
@@ -1255,6 +1439,10 @@ def get_batch_accounts(batch_id):
     return rows
 
 
+# =========================
+# Admin Review Session
+# =========================
+
 def set_admin_review_session(admin_telegram_id, batch_code, status):
     conn = get_connection()
     cursor = conn.cursor()
@@ -1309,6 +1497,10 @@ def clear_admin_review_session(admin_telegram_id):
     conn.commit()
     conn.close()
 
+
+# =========================
+# Review Engine
+# =========================
 
 def review_batch_by_valid_usernames(batch_code, valid_usernames):
     normalized_valid_usernames = {
@@ -1524,9 +1716,15 @@ def review_batch_by_valid_usernames(batch_code, valid_usernames):
     }
 
 
+# =========================
+# Reports / Timezone Fixed
+# =========================
+
 def get_today_report_by_user_id(user_id):
     conn = get_connection()
     cursor = conn.cursor()
+
+    start_utc, end_utc = get_bd_today_utc_range()
 
     cursor.execute(
         """
@@ -1535,9 +1733,10 @@ def get_today_report_by_user_id(user_id):
             SUM(CASE WHEN submit_type = '2fa' THEN 1 ELSE 0 END) AS twofa_submitted_today
         FROM submission_accounts
         WHERE user_id = ?
-          AND DATE(created_at) = DATE('now', 'localtime')
+          AND created_at >= ?
+          AND created_at < ?
         """,
-        (user_id,),
+        (user_id, start_utc, end_utc),
     )
     submitted_row = cursor.fetchone()
 
@@ -1551,9 +1750,10 @@ def get_today_report_by_user_id(user_id):
         FROM submission_accounts
         WHERE user_id = ?
           AND reviewed_at IS NOT NULL
-          AND DATE(reviewed_at) = DATE('now', 'localtime')
+          AND reviewed_at >= ?
+          AND reviewed_at < ?
         """,
-        (user_id,),
+        (user_id, start_utc, end_utc),
     )
     review_row = cursor.fetchone()
 
@@ -1565,9 +1765,10 @@ def get_today_report_by_user_id(user_id):
         FROM submissions
         WHERE user_id = ?
           AND reviewed_at IS NOT NULL
-          AND DATE(reviewed_at) = DATE('now', 'localtime')
+          AND reviewed_at >= ?
+          AND reviewed_at < ?
         """,
-        (user_id,),
+        (user_id, start_utc, end_utc),
     )
     earned_row = cursor.fetchone()
 
@@ -1716,6 +1917,8 @@ def get_system_report():
     conn = get_connection()
     cursor = conn.cursor()
 
+    start_utc, end_utc = get_bd_today_utc_range()
+
     cursor.execute("SELECT COUNT(*) AS total_users FROM users")
     total_users = cursor.fetchone()["total_users"] or 0
 
@@ -1761,8 +1964,10 @@ def get_system_report():
             SUM(CASE WHEN submit_type = 'cookie' THEN 1 ELSE 0 END) AS today_cookie_submitted,
             SUM(CASE WHEN submit_type = '2fa' THEN 1 ELSE 0 END) AS today_twofa_submitted
         FROM submission_accounts
-        WHERE DATE(created_at) = DATE('now', 'localtime')
-        """
+        WHERE created_at >= ?
+          AND created_at < ?
+        """,
+        (start_utc, end_utc),
     )
     submitted_row = cursor.fetchone()
 
@@ -1775,8 +1980,10 @@ def get_system_report():
             SUM(CASE WHEN submit_type = '2fa' AND status = 'rejected' THEN 1 ELSE 0 END) AS today_twofa_rejected
         FROM submission_accounts
         WHERE reviewed_at IS NOT NULL
-          AND DATE(reviewed_at) = DATE('now', 'localtime')
-        """
+          AND reviewed_at >= ?
+          AND reviewed_at < ?
+        """,
+        (start_utc, end_utc),
     )
     review_row = cursor.fetchone()
 
@@ -1787,8 +1994,10 @@ def get_system_report():
             COALESCE(SUM(CASE WHEN submit_type = '2fa' THEN approved_amount ELSE 0 END), 0) AS today_twofa_payout
         FROM submissions
         WHERE reviewed_at IS NOT NULL
-          AND DATE(reviewed_at) = DATE('now', 'localtime')
-        """
+          AND reviewed_at >= ?
+          AND reviewed_at < ?
+        """,
+        (start_utc, end_utc),
     )
     payout_row = cursor.fetchone()
 
@@ -1847,6 +2056,10 @@ def get_system_report():
         "today_twofa_payout": today_twofa_payout,
     }
 
+
+# =========================
+# Admin Action Session
+# =========================
 
 def set_admin_action_session(
     admin_telegram_id,
@@ -1920,52 +2133,639 @@ def clear_admin_action_session(admin_telegram_id):
 
     conn.commit()
     conn.close()
-def get_lifetime_referrals_for_user(referred_user_id):
+
+from datetime import datetime, timedelta
+
+
+# ================= WEEKLY RANKING ENGINE =================
+
+def get_bd_now():
+    return datetime.utcnow() + timedelta(hours=6)
+
+
+def get_current_week_key():
+    """
+    Returns Bangladesh local week key like: 2026-W15
+    Monday-based week.
+    """
+    now_bd = get_bd_now()
+    iso_year, iso_week, _ = now_bd.isocalendar()
+    return f"{iso_year}-W{iso_week:02d}"
+
+
+def ensure_weekly_ranking_tables():
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS weekly_rankings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            week_key TEXT NOT NULL,
+            user_id INTEGER NOT NULL,
+            score REAL NOT NULL DEFAULT 0,
+            valid_count INTEGER NOT NULL DEFAULT 0,
+            cookie_valid_count INTEGER NOT NULL DEFAULT 0,
+            twofa_valid_count INTEGER NOT NULL DEFAULT 0,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(week_key, user_id)
+        )
+        """
+    )
+
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS weekly_bonus_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            week_key TEXT NOT NULL,
+            user_id INTEGER NOT NULL,
+            rank_position INTEGER NOT NULL,
+            bonus_amount REAL NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(week_key, user_id)
+        )
+        """
+    )
+
+    conn.commit()
+    conn.close()
+
+
+def update_weekly_ranking_after_review(user_id, batch_type, valid_count):
+    ensure_weekly_ranking_tables()
+
+    if valid_count <= 0:
+        return
+
+    week_key = get_current_week_key()
+
+    cookie_valid = valid_count if batch_type == "cookie" else 0
+    twofa_valid = valid_count if batch_type == "2fa" else 0
+
+    # ranking score uses effective valid logic
+    score_add = (valid_count * 2) if batch_type == "cookie" else valid_count
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        INSERT INTO weekly_rankings (
+            week_key, user_id, score, valid_count, cookie_valid_count, twofa_valid_count, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(week_key, user_id)
+        DO UPDATE SET
+            score = score + excluded.score,
+            valid_count = valid_count + excluded.valid_count,
+            cookie_valid_count = cookie_valid_count + excluded.cookie_valid_count,
+            twofa_valid_count = twofa_valid_count + excluded.twofa_valid_count,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        (week_key, user_id, score_add, valid_count, cookie_valid, twofa_valid),
+    )
+
+    conn.commit()
+    conn.close()
+
+
+def get_weekly_top_rankings(limit=10, week_key=None):
+    ensure_weekly_ranking_tables()
+
+    if week_key is None:
+        week_key = get_current_week_key()
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        SELECT wr.*,
+               u.full_name,
+               u.username
+        FROM weekly_rankings wr
+        JOIN users u ON u.id = wr.user_id
+        WHERE wr.week_key = ?
+        ORDER BY wr.score DESC, wr.updated_at ASC, wr.user_id ASC
+        LIMIT ?
+        """,
+        (week_key, limit),
+    )
+    rows = cursor.fetchall()
+    conn.close()
+    return rows
+
+
+def get_user_weekly_rank_position(user_id, week_key=None):
+    ensure_weekly_ranking_tables()
+
+    if week_key is None:
+        week_key = get_current_week_key()
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        SELECT user_id, score, updated_at
+        FROM weekly_rankings
+        WHERE week_key = ?
+        ORDER BY score DESC, updated_at ASC, user_id ASC
+        """,
+        (week_key,),
+    )
+    rows = cursor.fetchall()
+    conn.close()
+
+    for index, row in enumerate(rows, start=1):
+        if row["user_id"] == user_id:
+            return {
+                "position": index,
+                "score": row["score"],
+                "week_key": week_key,
+                "total_ranked_users": len(rows),
+            }
+
+    return {
+        "position": None,
+        "score": 0,
+        "week_key": week_key,
+        "total_ranked_users": len(rows),
+    }
+
+
+def get_weekly_bonus_amounts():
+    try:
+        return dict(WEEKLY_RANKING_BONUS)
+    except Exception:
+        return {
+            1: 200.0,
+            2: 150.0,
+            3: 100.0,
+            4: 50.0,
+            5: 50.0,
+            6: 50.0,
+            7: 50.0,
+            8: 50.0,
+            9: 50.0,
+            10: 50.0,
+        }
+
+def apply_weekly_bonus_if_needed(target_week_key=None):
+    """
+    Applies weekly bonus once per user per week.
+    Intended to be called after any batch review.
+    """
+    ensure_weekly_ranking_tables()
+
+    if target_week_key is None:
+        now_bd = get_bd_now()
+        previous_week_date = now_bd - timedelta(days=7)
+        iso_year, iso_week, _ = previous_week_date.isocalendar()
+        target_week_key = f"{iso_year}-W{iso_week:02d}"
+
+    bonus_map = get_weekly_bonus_amounts()
+    top_rows = get_weekly_top_rankings(limit=10, week_key=target_week_key)
+
+    if not top_rows:
+        return {"applied_count": 0, "week_key": target_week_key}
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    applied_count = 0
+
+    for position, row in enumerate(top_rows, start=1):
+        bonus_amount = bonus_map.get(position)
+        if not bonus_amount or bonus_amount <= 0:
+            continue
+
+        cursor.execute(
+            """
+            SELECT id
+            FROM weekly_bonus_logs
+            WHERE week_key = ? AND user_id = ?
+            """,
+            (target_week_key, row["user_id"]),
+        )
+        existing = cursor.fetchone()
+
+        if existing:
+            continue
+
+        cursor.execute(
+            """
+            UPDATE balances
+            SET main_balance = main_balance + ?,
+                total_earned = total_earned + ?
+            WHERE user_id = ?
+            """,
+            (bonus_amount, bonus_amount, row["user_id"]),
+        )
+
+        cursor.execute(
+            """
+            INSERT INTO weekly_bonus_logs (week_key, user_id, rank_position, bonus_amount)
+            VALUES (?, ?, ?, ?)
+            """,
+            (target_week_key, row["user_id"], position, bonus_amount),
+        )
+
+        applied_count += 1
+
+    conn.commit()
+    conn.close()
+
+    return {
+        "applied_count": applied_count,
+        "week_key": target_week_key,
+    }
+def get_weekly_bonus_amounts():
+    return dict(WEEKLY_RANKING_BONUS)
+
+
+# ================= WITHDRAW SYSTEM =================
+def ensure_withdraw_tables():
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS withdraw_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            amount REAL NOT NULL,
+            method TEXT NOT NULL,
+            account_number TEXT,
+            withdraw_type TEXT,
+            fee_amount REAL NOT NULL DEFAULT 0,
+            net_amount REAL NOT NULL DEFAULT 0,
+            usdt_amount REAL,
+            balance_before REAL NOT NULL DEFAULT 0,
+            balance_after REAL NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'pending',
+            admin_note TEXT,
+            admin_message TEXT,
+            trx_id TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            processed_at TIMESTAMP,
+            processed_by INTEGER,
+            FOREIGN KEY (user_id) REFERENCES users(id)
+        )
+        """
+    )
+
+    cursor.execute("PRAGMA table_info(withdraw_requests)")
+    existing_columns = {row["name"] for row in cursor.fetchall()}
+
+    alter_queries = [
+        ("account_number", "ALTER TABLE withdraw_requests ADD COLUMN account_number TEXT"),
+        ("withdraw_type", "ALTER TABLE withdraw_requests ADD COLUMN withdraw_type TEXT"),
+        ("fee_amount", "ALTER TABLE withdraw_requests ADD COLUMN fee_amount REAL NOT NULL DEFAULT 0"),
+        ("net_amount", "ALTER TABLE withdraw_requests ADD COLUMN net_amount REAL NOT NULL DEFAULT 0"),
+        ("usdt_amount", "ALTER TABLE withdraw_requests ADD COLUMN usdt_amount REAL"),
+        ("balance_before", "ALTER TABLE withdraw_requests ADD COLUMN balance_before REAL NOT NULL DEFAULT 0"),
+        ("balance_after", "ALTER TABLE withdraw_requests ADD COLUMN balance_after REAL NOT NULL DEFAULT 0"),
+        ("admin_note", "ALTER TABLE withdraw_requests ADD COLUMN admin_note TEXT"),
+        ("admin_message", "ALTER TABLE withdraw_requests ADD COLUMN admin_message TEXT"),
+        ("trx_id", "ALTER TABLE withdraw_requests ADD COLUMN trx_id TEXT"),
+        ("processed_at", "ALTER TABLE withdraw_requests ADD COLUMN processed_at TIMESTAMP"),
+        ("processed_by", "ALTER TABLE withdraw_requests ADD COLUMN processed_by INTEGER"),
+    ]
+
+    for column_name, query in alter_queries:
+        if column_name not in existing_columns:
+            cursor.execute(query)
+
+    conn.commit()
+    conn.close()
+
+
+def has_pending_withdraw_request(user_id):
+    ensure_withdraw_tables()
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        SELECT id
+        FROM withdraw_requests
+        WHERE user_id = ?
+          AND status = 'pending'
+        LIMIT 1
+        """,
+        (user_id,),
+    )
+    row = cursor.fetchone()
+
+    conn.close()
+    return row is not None
+
+
+def get_withdraw_request_by_id(request_id):
+    ensure_withdraw_tables()
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        SELECT wr.*, u.full_name, u.username, u.telegram_id
+        FROM withdraw_requests wr
+        JOIN users u ON u.id = wr.user_id
+        WHERE wr.id = ?
+        """,
+        (request_id,),
+    )
+    row = cursor.fetchone()
+
+    conn.close()
+    return row
+
+
+def get_pending_withdraw_requests(limit=20):
+    ensure_withdraw_tables()
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        SELECT wr.*, u.full_name, u.username, u.telegram_id
+        FROM withdraw_requests wr
+        JOIN users u ON u.id = wr.user_id
+        WHERE wr.status = 'pending'
+        ORDER BY wr.id ASC
+        LIMIT ?
+        """,
+        (limit,),
+    )
+    rows = cursor.fetchall()
+
+    conn.close()
+    return rows
+
+
+def get_withdraw_history_by_user_id(user_id, limit=5):
+    ensure_withdraw_tables()
+
     conn = get_connection()
     cursor = conn.cursor()
 
     cursor.execute(
         """
         SELECT *
-        FROM referrals
-        WHERE referred_user_id = ?
-          AND is_valid = 1
-          AND reward_type = 'lifetime'
-          AND lifetime_enabled = 1
+        FROM withdraw_requests
+        WHERE user_id = ?
+        ORDER BY id DESC
+        LIMIT ?
         """,
-        (referred_user_id,),
+        (user_id, limit),
     )
-
     rows = cursor.fetchall()
+
     conn.close()
     return rows
 
-
-def get_referral_commission_rate(user_id, work_type):
-    user = get_user_by_id(user_id)
-    if not user:
-        return 0.0
-
-    rank = user["rank"]
-
-    if work_type == "2fa":
-        return TWOFA_REFERRAL_RATES.get(rank, 0.05)
-
-    return COOKIE_REFERRAL_RATES.get(rank, 0.05)
+# ================= WITHDRAW SYSTEM V2 =================
+# paste this into end of database.py
+def get_min_withdraw_amount():
+    return 20.0
 
 
-def add_main_balance(user_id, amount):
+def get_withdraw_method_rules():
+    return {
+        "Bkash": {
+            "Mobile Recharge": {"minimum": 20.0, "fee": 0.0},
+            "Send Money": {"minimum": 100.0, "fee": 10.0},
+        },
+        "Nagad": {
+            "Mobile Recharge": {"minimum": 20.0, "fee": 0.0},
+            "Send Money": {"minimum": 100.0, "fee": 10.0},
+        },
+        "Rocket": {
+            "Mobile Recharge": {"minimum": 20.0, "fee": 0.0},
+            "Send Money": {"minimum": 100.0, "fee": 5.0},
+        },
+        "Binance": {
+            "USDT": {"minimum": 20.0, "fee": 0.0, "rate": 115.0},
+        },
+    }
+
+
+def calculate_withdraw_preview(method, withdraw_type, amount):
+    rules = get_withdraw_method_rules()
+
+    if method not in rules:
+        return {"error": "invalid_method"}
+
+    if withdraw_type not in rules[method]:
+        return {"error": "invalid_withdraw_type"}
+
+    amount = float(amount)
+    rule = rules[method][withdraw_type]
+
+    minimum_amount = float(rule.get("minimum", 0))
+    fee_amount = float(rule.get("fee", 0))
+
+    if amount < minimum_amount:
+        return {
+            "error": "minimum_not_met",
+            "minimum_amount": minimum_amount,
+        }
+
+    net_amount = amount - fee_amount
+    if net_amount < 0:
+        net_amount = 0.0
+
+    result = {
+        "method": method,
+        "withdraw_type": withdraw_type,
+        "amount": float(amount),
+        "fee_amount": fee_amount,
+        "net_amount": net_amount,
+    }
+
+    if method == "Binance":
+        rate = float(rule.get("rate", 115.0))
+        usdt_amount = amount / rate
+        result["rate"] = rate
+        result["usdt_amount"] = round(usdt_amount, 8)
+    else:
+        result["rate"] = None
+        result["usdt_amount"] = None
+
+    return result
+
+def create_withdraw_request(user_id, amount, method, account_number, withdraw_type):
+    ensure_withdraw_tables()
+
+    preview = calculate_withdraw_preview(method, withdraw_type, amount)
+    if "error" in preview:
+        return preview
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute("BEGIN IMMEDIATE")
+
+        cursor.execute(
+            """
+            SELECT id
+            FROM withdraw_requests
+            WHERE user_id = ?
+              AND status = 'pending'
+            LIMIT 1
+            """,
+            (user_id,),
+        )
+        existing_pending = cursor.fetchone()
+
+        if existing_pending:
+            conn.rollback()
+            conn.close()
+            return {"error": "pending_request_exists"}
+
+        cursor.execute(
+            """
+            SELECT *
+            FROM balances
+            WHERE user_id = ?
+            """,
+            (user_id,),
+        )
+        balance = cursor.fetchone()
+
+        if not balance:
+            conn.rollback()
+            conn.close()
+            return {"error": "balance_not_found"}
+
+        main_balance = float(balance["main_balance"] or 0)
+
+        if float(amount) > main_balance:
+            conn.rollback()
+            conn.close()
+            return {
+                "error": "insufficient_balance",
+                "main_balance": main_balance,
+            }
+
+        balance_before = main_balance
+        balance_after = main_balance - float(amount)
+
+        cursor.execute(
+            """
+            INSERT INTO withdraw_requests (
+                user_id, amount, method, account_number, withdraw_type,
+                fee_amount, net_amount, usdt_amount,
+                balance_before, balance_after, status
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+            """,
+            (
+                user_id,
+                float(amount),
+                method,
+                account_number,
+                withdraw_type,
+                preview["fee_amount"],
+                preview["net_amount"],
+                preview["usdt_amount"],
+                balance_before,
+                balance_after,
+            ),
+        )
+
+        request_id = cursor.lastrowid
+        conn.commit()
+
+        return {
+            "success": True,
+            "request_id": request_id,
+            "user_id": user_id,
+            "amount": float(amount),
+            "method": method,
+            "withdraw_type": withdraw_type,
+            "account_number": account_number,
+            "fee_amount": preview["fee_amount"],
+            "net_amount": preview["net_amount"],
+            "usdt_amount": preview["usdt_amount"],
+            "balance_before": balance_before,
+            "balance_after": balance_after,
+        }
+
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+def approve_withdraw_request(request_id, admin_id, admin_message="", trx_id=""):
+    ensure_withdraw_tables()
+
     conn = get_connection()
     cursor = conn.cursor()
 
     cursor.execute(
         """
+        SELECT *
+        FROM withdraw_requests
+        WHERE id = ?
+        """,
+        (request_id,),
+    )
+    request = cursor.fetchone()
+
+    if not request:
+        conn.close()
+        return {"error": "request_not_found"}
+
+    if request["status"] != "pending":
+        conn.close()
+        return {"error": "already_processed", "status": request["status"]}
+
+    user_id = request["user_id"]
+    amount = float(request["amount"])
+
+    balance = get_balance_by_user_id(user_id)
+    if not balance:
+        conn.close()
+        return {"error": "balance_not_found"}
+
+    main_balance = float(balance["main_balance"] or 0)
+    if amount > main_balance:
+        conn.close()
+        return {"error": "insufficient_balance", "main_balance": main_balance}
+
+    balance_before = main_balance
+    balance_after = main_balance - amount
+
+    cursor.execute(
+        """
         UPDATE balances
-        SET main_balance = main_balance + ?,
-            total_earned = total_earned + ?
+        SET main_balance = main_balance - ?,
+            total_withdrawn = total_withdrawn + ?
         WHERE user_id = ?
         """,
         (amount, amount, user_id),
+    )
+
+    cursor.execute(
+        """
+        UPDATE withdraw_requests
+        SET status = 'approved',
+            admin_message = ?,
+            trx_id = ?,
+            balance_before = ?,
+            balance_after = ?,
+            processed_at = CURRENT_TIMESTAMP,
+            processed_by = ?
+        WHERE id = ?
+        """,
+        (admin_message, trx_id, balance_before, balance_after, admin_id, request_id),
     )
 
     conn.commit()
@@ -1973,75 +2773,310 @@ def add_main_balance(user_id, amount):
 
     return {
         "success": True,
+        "request_id": request_id,
         "user_id": user_id,
         "amount": amount,
+        "method": request["method"],
+        "withdraw_type": request["withdraw_type"],
+        "account_number": request["account_number"],
+        "fee_amount": float(request["fee_amount"] or 0),
+        "net_amount": float(request["net_amount"] or 0),
+        "usdt_amount": float(request["usdt_amount"] or 0) if request["usdt_amount"] is not None else None,
+        "balance_before": balance_before,
+        "balance_after": balance_after,
+        "admin_message": admin_message,
+        "trx_id": trx_id,
+        "status": "approved",
     }
-    
-def get_referral_rate(rank_name, work_type="cookie"):
-    conn = get_connection()
-    cursor = conn.cursor()
 
-    cursor.execute(
-        """
-        SELECT rate
-        FROM referral_rates
-        WHERE rank_name = ? AND work_type = ?
-        """,
-        (rank_name, work_type),
-    )
-    row = cursor.fetchone()
-
-    conn.close()
-
-    if row:
-        return float(row["rate"])
-
-    if work_type == "2fa":
-        return TWOFA_REFERRAL_RATES.get(rank_name, 0.05)
-
-    return COOKIE_REFERRAL_RATES.get(rank_name, 0.05)
-
-
-def update_referral_rate(rank_name, new_rate, work_type="cookie"):
-    valid_work_types = {"cookie", "2fa"}
-
-    if rank_name not in set(RANKS):
-        return {"error": "invalid_rank"}
-
-    if work_type not in valid_work_types:
-        return {"error": "invalid_work_type"}
+def reject_withdraw_request(request_id, admin_id, reject_reason=""):
+    ensure_withdraw_tables()
 
     conn = get_connection()
     cursor = conn.cursor()
 
     cursor.execute(
         """
-        SELECT rate
-        FROM referral_rates
-        WHERE rank_name = ? AND work_type = ?
+        SELECT *
+        FROM withdraw_requests
+        WHERE id = ?
         """,
-        (rank_name, work_type),
+        (request_id,),
     )
-    existing = cursor.fetchone()
+    request = cursor.fetchone()
 
-    old_rate = float(existing["rate"]) if existing else None
+    if not request:
+        conn.close()
+        return {"error": "request_not_found"}
+
+    if request["status"] != "pending":
+        conn.close()
+        return {"error": "already_processed", "status": request["status"]}
 
     cursor.execute(
         """
-        INSERT INTO referral_rates (rank_name, work_type, rate)
-        VALUES (?, ?, ?)
-        ON CONFLICT(rank_name, work_type)
-        DO UPDATE SET rate = excluded.rate
+        UPDATE withdraw_requests
+        SET status = 'rejected',
+            admin_note = ?,
+            processed_at = CURRENT_TIMESTAMP,
+            processed_by = ?
+        WHERE id = ?
         """,
-        (rank_name, work_type, new_rate),
+        (reject_reason, admin_id, request_id),
     )
 
     conn.commit()
     conn.close()
 
     return {
-        "rank_name": rank_name,
-        "work_type": work_type,
-        "old_rate": old_rate,
-        "new_rate": float(new_rate),
+        "success": True,
+        "request_id": request_id,
+        "user_id": request["user_id"],
+        "amount": float(request["amount"]),
+        "method": request["method"],
+        "withdraw_type": request["withdraw_type"],
+        "account_number": request["account_number"],
+        "fee_amount": float(request["fee_amount"] or 0),
+        "net_amount": float(request["net_amount"] or 0),
+        "usdt_amount": float(request["usdt_amount"] or 0) if request["usdt_amount"] is not None else None,
+        "balance_before": float(request["balance_before"] or 0),
+        "balance_after": float(request["balance_after"] or 0),
+        "reject_reason": reject_reason,
+        "status": "rejected",
     }
+
+
+def get_user_balance_by_id_or_username(value):
+    target_user = None
+
+    if str(value).isdigit():
+        target_user = get_user_by_id(int(value))
+    else:
+        target_user = get_user_by_username(str(value))
+
+    if not target_user:
+        return {"error": "user_not_found"}
+
+    balance = get_balance_by_user_id(target_user["id"])
+    if not balance:
+        return {"error": "balance_not_found"}
+
+    return {
+        "user_id": target_user["id"],
+        "full_name": target_user["full_name"],
+        "username": target_user["username"],
+        "main_balance": float(balance["main_balance"] or 0),
+        "hold_balance": float(balance["hold_balance"] or 0),
+        "total_earned": float(balance["total_earned"] or 0),
+        "total_withdrawn": float(balance["total_withdrawn"] or 0),
+    }
+
+
+# ================= USER MODERATION SYSTEM =================
+
+def ensure_user_moderation_columns():
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute("PRAGMA table_info(users)")
+    existing_columns = {row["name"] for row in cursor.fetchall()}
+
+    alter_queries = [
+        ("is_banned", "ALTER TABLE users ADD COLUMN is_banned INTEGER NOT NULL DEFAULT 0"),
+        ("ban_reason", "ALTER TABLE users ADD COLUMN ban_reason TEXT"),
+        ("banned_at", "ALTER TABLE users ADD COLUMN banned_at TIMESTAMP"),
+    ]
+
+    for column_name, query in alter_queries:
+        if column_name not in existing_columns:
+            cursor.execute(query)
+
+    conn.commit()
+    conn.close()
+
+
+def get_user_by_username(username):
+    ensure_user_moderation_columns()
+
+    username = str(username).strip().lstrip("@")
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        SELECT *
+        FROM users
+        WHERE username = ?
+        LIMIT 1
+        """,
+        (username,),
+    )
+    row = cursor.fetchone()
+
+    conn.close()
+    return row
+
+
+def get_user_by_id(user_id):
+    ensure_user_moderation_columns()
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        SELECT *
+        FROM users
+        WHERE id = ?
+        LIMIT 1
+        """,
+        (user_id,),
+    )
+    row = cursor.fetchone()
+
+    conn.close()
+    return row
+
+
+def find_user_by_id_or_username(value):
+    ensure_user_moderation_columns()
+
+    value = str(value).strip()
+
+    if value.isdigit():
+        user = get_user_by_id(int(value))
+    else:
+        user = get_user_by_username(value)
+
+    if not user:
+        return {"error": "user_not_found"}
+
+    balance = get_balance_by_user_id(user["id"])
+
+    return {
+        "id": user["id"],
+        "telegram_id": user["telegram_id"],
+        "full_name": user["full_name"],
+        "username": user["username"],
+        "rank": user["rank"],
+        "is_banned": int(user["is_banned"] or 0),
+        "ban_reason": user["ban_reason"],
+        "banned_at": user["banned_at"],
+        "main_balance": float(balance["main_balance"] or 0) if balance else 0.0,
+        "hold_balance": float(balance["hold_balance"] or 0) if balance else 0.0,
+    }
+
+
+def is_user_banned(user_id):
+    ensure_user_moderation_columns()
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        SELECT is_banned
+        FROM users
+        WHERE id = ?
+        LIMIT 1
+        """,
+        (user_id,),
+    )
+    row = cursor.fetchone()
+
+    conn.close()
+
+    if not row:
+        return False
+
+    return int(row["is_banned"] or 0) == 1
+
+
+def ban_user_by_id(user_id, reason=""):
+    ensure_user_moderation_columns()
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        UPDATE users
+        SET is_banned = 1,
+            ban_reason = ?,
+            banned_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+        """,
+        (reason, user_id),
+    )
+
+    changed = cursor.rowcount
+    conn.commit()
+    conn.close()
+
+    return changed > 0
+
+
+def unban_user_by_id(user_id):
+    ensure_user_moderation_columns()
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        UPDATE users
+        SET is_banned = 0,
+            ban_reason = NULL,
+            banned_at = NULL
+        WHERE id = ?
+        """,
+        (user_id,),
+    )
+
+    changed = cursor.rowcount
+    conn.commit()
+    conn.close()
+
+    return changed > 0
+
+
+# ================= BROADCAST SYSTEM =================
+
+def get_active_users_for_broadcast(rank=None):
+    ensure_user_moderation_columns()
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    if rank and rank != "ALL":
+        cursor.execute(
+            """
+            SELECT *
+            FROM users
+            WHERE rank = ?
+              AND COALESCE(is_banned, 0) = 0
+            ORDER BY id ASC
+            """,
+            (rank,),
+        )
+    else:
+        cursor.execute(
+            """
+            SELECT *
+            FROM users
+            WHERE COALESCE(is_banned, 0) = 0
+            ORDER BY id ASC
+            """
+        )
+
+    rows = cursor.fetchall()
+    conn.close()
+    return rows
+
+
+def get_rank_list_for_broadcast():
+    try:
+        return list(RANKS)
+    except Exception:
+        return ["Bronze", "Silver", "Gold", "VIP"]

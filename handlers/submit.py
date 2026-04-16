@@ -10,8 +10,12 @@ from database import (
     is_pending_username_exists,
     create_single_account_submission,
     update_user_mode,
+    is_user_banned,
 )
-from handlers.menu import get_submit_menu_keyboard, get_submit_type_keyboard
+from handlers.menu import (
+    get_submit_menu_keyboard, get_submit_type_keyboard,
+    get_main_menu_keyboard,
+)
 
 
 def parse_cookie_account_line(text: str):
@@ -100,6 +104,21 @@ def parse_2fa_account_line(text: str):
 
 
 def build_converted_line(username: str, password: str, extra: str, cookie: str) -> str:
+    """
+    Build converted line for push API.
+
+    Format must match website:
+    username:password||extra|cookie||
+
+    Important:
+    - If extra is empty -> still keep the separator -> results in |||cookie||
+    - This is required by the API parser
+    """
+    username = (username or "").strip()
+    password = (password or "").strip()
+    extra = (extra or "").strip()
+    cookie = (cookie or "").strip()
+
     return f"{username}:{password}||{extra}|{cookie}||"
 
 
@@ -217,16 +236,24 @@ def extract_counts(status_json: dict):
 
 
 def push_and_check_status(converted_line: str):
+    print("CONVERTED LINE:", converted_line)
+
     try:
         encoded_line = base64.b64encode(converted_line.encode("utf-8")).decode("utf-8")
 
         push_response = requests.post(
             PUSH_API_URL,
-            json={"data": encoded_line},
+            data=f"accounts={encoded_line}",
+            headers={
+                "Content-Type": "text/plain",
+                "Origin": "https://submitwork.org",
+                "Referer": "https://submitwork.org/",
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+            },
             timeout=20,
         )
 
-        if push_response.status_code != 200:
+        if push_response.status_code not in (200, 201, 202):
             return {
                 "success": False,
                 "message": f"Push API HTTP {push_response.status_code}"
@@ -240,6 +267,8 @@ def push_and_check_status(converted_line: str):
                 "message": "Push API returned invalid JSON"
             }
 
+        print("PUSH JSON:", push_json)
+
         job_id = extract_job_id(push_json)
         if not job_id:
             return {
@@ -247,9 +276,8 @@ def push_and_check_status(converted_line: str):
                 "message": "job_id not found in push response"
             }
 
-        # Retry status check
-        max_attempts = 3
-        wait_seconds = 2
+        max_attempts = 8
+        wait_seconds = 3
 
         for _ in range(max_attempts):
             time.sleep(wait_seconds)
@@ -267,10 +295,13 @@ def push_and_check_status(converted_line: str):
             except Exception:
                 continue
 
+            print("STATUS JSON:", status_json)
+
             if not is_status_complete(status_json):
                 continue
 
             success_count, failed_count = extract_counts(status_json)
+            print("STATUS COUNTS:", success_count, failed_count)
 
             if success_count >= 1 and failed_count == 0:
                 return {
@@ -290,9 +321,11 @@ def push_and_check_status(converted_line: str):
             }
 
         return {
-            "success": False,
+            "success": True,
             "job_id": job_id,
-            "message": "Status check timeout or still processing"
+            "success_count": 0,
+            "failed_count": 0,
+            "message": "Push accepted and queued for processing"
         }
 
     except Exception as e:
@@ -311,6 +344,15 @@ async def submit_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user:
         await update.message.reply_text(
             "❌ You are not registered yet.\n\nPlease use /start first."
+        )
+        return
+
+    if is_user_banned(user["id"]):
+        await update.message.reply_text(
+            "🚫 Account Restricted\n\n"
+            "Your account is currently banned.\n"
+            "You cannot submit accounts right now.",
+            reply_markup=get_main_menu_keyboard(telegram_id)
         )
         return
 
@@ -466,7 +508,6 @@ async def process_cookie_account_submission(update: Update, context: ContextType
     rank = user["rank"]
     locked_rate = get_rate_by_rank(rank, "cookie")
 
-    # Normal mode
     if parsed["mode"] == "normal":
         submission_id, total_hold_amount = create_single_account_submission(
             user_id=user["id"],
@@ -489,7 +530,6 @@ async def process_cookie_account_submission(update: Update, context: ContextType
         )
         return
 
-    # Push mode
     extra = parsed["extra"]
     cookie = parsed["cookie"]
 
@@ -517,7 +557,6 @@ async def process_cookie_account_submission(update: Update, context: ContextType
         )
         return
 
-    # Save only after final success
     submission_id, total_hold_amount = create_single_account_submission(
         user_id=user["id"],
         account_username=username,
